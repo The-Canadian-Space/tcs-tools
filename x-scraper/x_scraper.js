@@ -75,14 +75,18 @@ const DEFAULT_MAX_PER_FEED = 200;
 //   - the same date window, exclude_replies and any_words rules;
 //   - no native retweets: X search leaves them out by default (0 of the 936
 //     tweets kept in scraper-runs/ on 11-21 were retweets);
-//   - at most PAGE_SIZE tweets, newest first: the search path only ever reads
-//     one page, because rettiwt 7.x gives `next` as a string and the loop
-//     below reads `next.value` (left as it is here; changing it changes what
-//     every blog gets).
+//   - newest first, up to max_per_feed (see X_SCRAPER_PAGING_V1 below).
 // Once search fails in a run, the run's later feeds skip it.
-// 20 pages read about a week of @elonmusk (the busiest feed) on 11-21; a run
-// of 6 feeds stays far under the 500 calls per 15 min.
-const TIMELINE_MAX_PAGES = 20;
+//
+// X_SCRAPER_PAGING_V1 (tcs-workflows#318, 2026-12-03). Both routes now read
+// every tweet in the window, up to max_per_feed. Before, each feed stopped at
+// 20: search read one page, because rettiwt 7.x gives `next` as a string and
+// the loop read `next.value`, and the timeline copied that cap.
+// TIMELINE_MAX_PAGES: on 11-23 and 11-30, 20 pages of @elonmusk (the busiest
+// feed; his replies fill the pages) stopped short of the 7-day window. 40
+// pages cover it. UserTweetsAndReplies allows 500 calls per 15 minutes; the
+// largest run (the SpaceX Report) reads 6 feeds, so at most 240 pages.
+const TIMELINE_MAX_PAGES = 40;
 const TIMELINE_MAX_ATTEMPTS = 3;
 
 // ─────────────────────────────────────────────────────────────────
@@ -306,7 +310,8 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
     // If we paged into tweets older than the window, stop.
     if (oldestInBatch && oldestInBatch < startDate) break;
 
-    const nextCursor = result.next?.value;
+    // rettiwt 7.x gives `next` as a string; older versions gave { value }.
+    const nextCursor = typeof result.next === 'string' ? result.next : result.next?.value;
     if (!nextCursor || nextCursor === cursor) break;
     cursor = nextCursor;
   }
@@ -316,7 +321,7 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
   // account's timeline before believing it.
   if (collected.length === 0) {
     try {
-      const fb = await timelineFallback(rettiwt, feed, startDate, Math.min(PAGE_SIZE, maxPerFeed));
+      const fb = await timelineFallback(rettiwt, feed, startDate, maxPerFeed);
       if (fb.tweets.length > 0) {
         ctx.searchDown = true;
         ctx.searchError = ctx.searchError ||
@@ -348,9 +353,8 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
 }
 
 async function fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx) {
-  const cap = Math.min(PAGE_SIZE, maxPerFeed);
   try {
-    const fb = await timelineFallback(rettiwt, feed, startDate, cap);
+    const fb = await timelineFallback(rettiwt, feed, startDate, maxPerFeed);
     return {
       tweets: fb.tweets,
       error: null,
