@@ -28,7 +28,8 @@ Each article record has shape:
     {
       "index", "title", "url", "date", "thumbnail", "images",
       "source", "word_count", "character_count",
-      "has_content", "error" (optional), "unknown_site" (optional)
+      "has_content", "error" (optional), "unknown_site" (optional),
+      "paywalled" (optional: true when the body is a paywalled stub opened by PAYWALL_MARKER)
     }
 Plus "content" in INLINE mode. In FILE mode, content lives in article-N.md.
 
@@ -1353,6 +1354,55 @@ async def _fetch_with_retry(
     return res, err, attempts_made
 
 
+# ============================================================
+# Paywalls
+# ============================================================
+# A paywalled page's free part comes through opened by this marker, so it can't pass for a whole article: SpaceNews's
+# stubs since 2026-06, and SpaceQ's since tcs-workflows#391. The marker is the body's first line in the article file,
+# and the index entry says "paywalled": true, because the Healthcheck reads the index, not the file.
+PAYWALL_MARKER = "[PAYWALL_BLOCKED]"
+
+# SPACEQ_PAYWALL_V1 (tcs-workflows#391): from late 2026-11 SpaceQ's metered paywall cut some articles after two or three
+# paragraphs, under a "You've read all free articles for the month" prompt with discount codes, a "Register now" offer
+# and sign-in links. In a 2026-12 audit of the kept runs, 12 SpaceQ files held only that, each indexed as an article.
+# TODO(tcs-workflows#391): the project owner's decision, open on the ticket. What an author gets for a paywalled
+# SpaceQ story:
+#   "teaser": the free paragraphs, opened by PAYWALL_MARKER, as a paywalled SpaceNews stub comes through
+#             (has_content stays true, and the index entry says "paywalled": true);
+#   "drop":   nothing: the result is a failure (has_content false, with an error), so no article file is written.
+# Until then it's "teaser", what SpaceNews's stubs get today. The prompt itself never reaches the file either way.
+SPACEQ_PAYWALL_MODE = "teaser"
+
+# The prompt's lines, any of which starts it: the meter's heading, the "discount offers" line, a subscription's
+# "Use code" line, the "Register now" offer, and links to SpaceQ's sign-up and sign-in dialogs. None of them was in a
+# whole SpaceQ article in the audited runs.
+_SPACEQ_PROMPT_LINE = re.compile(
+    r"^(?:#{1,6}[ \t]*)?You[\u2019']ve read all\b[^\n]{0,40}\bfree articles?\b"
+    r"|^[ \t]*(?:\*\*)?(?:[A-Z][a-z]+[ \t]+)?[Dd]iscount [Oo]ffers?:?(?:\*\*)?[ \t]*$"
+    r"|^[ \t]*\*\*[^*\n]{0,40}\bsubscription:?\*\*:?[ \t]*Use code\b"
+    r"|^[ \t]*Register now and get\b"
+    r"|^[^\n]*\]\(https?://(?:www\.)?spaceq\.ca/[^)\s]*#(?:register|signin)_modal\)",
+    re.MULTILINE)
+_SPACEQ_METER = re.compile(r"You[\u2019']ve read all\b[^\n]{0,40}\bfree articles?\b", re.IGNORECASE)
+# Without the meter's heading, a page that ends in the prompt is still a cut-off article when the text before the prompt
+# is this short (SpaceNews's stub rule uses the same size). The cut-off articles held 694 to 1,287 characters.
+SPACEQ_PAYWALL_MAX_CHARS = 2500
+
+
+def _spaceq_paywall(text: str):
+    """SPACEQ_PAYWALL_V1 (tcs-workflows#391): (the text without SpaceQ's paywall prompt, whether it's a cut-off
+    article). The prompt takes the place of the rest of the article, so everything from its first line goes, with the
+    rules and blank lines above it, and one heading line right above it (the prompt's own, if its wording changes)."""
+    m = _SPACEQ_PROMPT_LINE.search(text or "")
+    if not m:
+        return text, False
+    tail = r"(?:\n[ \t]*(?:\* \* \*)?[ \t]*)*"
+    kept = re.sub(tail + r"(?:\n[ \t]*#{1,6}[ \t][^\n]*)?" + tail + r"\Z", "", "\n" + text[: m.start()].rstrip())
+    kept = kept.lstrip("\n")
+    cut_off = bool(_SPACEQ_METER.search(text[m.start():])) or len(kept) < SPACEQ_PAYWALL_MAX_CHARS
+    return kept, cut_off
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -1423,7 +1473,7 @@ def _site_post_process(url: str, content: str) -> str:
             "subscribe for full access",
         ]
         if len(out) < 2500 and any(m in plain_low for m in paywall_markers):
-            out = "[PAYWALL_BLOCKED]\n\n" + out
+            out = PAYWALL_MARKER + "\n\n" + out
 
     # ---- europeanspaceflight.com ----
     if "europeanspaceflight.com" in host:
@@ -1600,6 +1650,10 @@ def _site_post_process(url: str, content: str) -> str:
     # excluded on the primary crawl; this covers the fallback crawl, which has no exclude.
     if "spaceq.ca" in host:
         out = re.sub(r"\n+###\s+_Related_\s*\Z", "", out).rstrip()
+        # SPACEQ_PAYWALL_V1 (tcs-workflows#391): the paywall prompt goes, and a cut-off article opens with the marker.
+        out, cut_off = _spaceq_paywall(out)
+        if cut_off:
+            out = PAYWALL_MARKER + "\n\n" + out
 
     # ---- spacescout.info ----
     if "spacescout.info" in host:
@@ -2087,6 +2141,15 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
             scope, scope_reason = "whole_page", "selector_matched_nothing"
     if scope == "whole_page":
         _log_event({"event": "scrape_whole_page", "url": url, "reason": scope_reason})
+        # SPACEQ_NO_BODY_V1 (tcs-workflows#391): SpaceQ's subscriber-only pages (the "In Defence of Canada briefing")
+        # have no article in div.entry-content, so the whole page came back: the menus, an ad, the subscription prices
+        # and the sign-in form, with discount codes. Three in a 2026-12 audit, none with article text, each after the
+        # unscoped retry. A SpaceQ page whose scoped pass found no article is a failure, not content. (A body from the
+        # scoped pass itself is kept, as for other sites.)
+        if "spaceq.ca" in _host_for(url) and scope_reason == "unscoped_retry":
+            _log_event({"event": "scrape_no_article", "url": url, "reason": scope_reason})
+            return _error_item(url, title, "No article body: SpaceQ's article element was missing or empty "
+                                           "(a subscriber-only page?), so only the site around it came back")
 
     # Detect anti-bot challenge pages masquerading as content
     low = content.lower()
@@ -2146,6 +2209,16 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     # Each block runs only if the URL host matches. See _site_post_process for details.
     raw_content = content   # the NASA teaser filter reads the footer that the cleanup cuts
     content = _site_post_process(url, content)
+
+    # PAYWALL_MARKER (tcs-workflows#391): the cleanup marked a paywalled stub. SpaceQ's follows SPACEQ_PAYWALL_MODE; a
+    # stub with no free text at all is a failure either way.
+    paywalled = content.startswith(PAYWALL_MARKER)
+    if paywalled and "spaceq.ca" in _host_for(url):
+        _log_event({"event": "scrape_paywalled", "url": url, "mode": SPACEQ_PAYWALL_MODE})
+        if SPACEQ_PAYWALL_MODE == "drop" or not content[len(PAYWALL_MARKER):].strip():
+            item = _error_item(url, title, "Paywalled: SpaceQ showed its free-article limit, not the whole article")
+            item["paywalled"] = True
+            return item
 
     # STOKE_H1_TITLE_V1 (tcs-workflows#244): Stoke's og:title and <title> can carry another story's headline; its h1 is right.
     page_title = (extract_h1_title(html) if "stokespace.com" in url.lower() else "") or extract_og_title(html) or extract_h1_title(html)
@@ -2210,6 +2283,8 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
         item["article_pictures"] = pictures   # ARTICLE_PICTURES_V1
     if scope_reason:
         item["scope_reason"] = scope_reason
+    if paywalled:
+        item["paywalled"] = True   # PAYWALL_MARKER (tcs-workflows#391): for the Healthcheck, which reads the index
     press_release_by = _press_release_by(url, html)
     if press_release_by:
         item["press_release_by"] = press_release_by
