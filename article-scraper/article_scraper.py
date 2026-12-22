@@ -1518,6 +1518,52 @@ def _spn_sponsor_start(text: str) -> int:
     return m.start()
 
 
+# NASA_GALLERY_V1 (tcs-workflows#394): a NASA gallery is a looping slider. Its markdown holds every slide, the slider's
+# copies of them, and the pager: each slide is a picture, a "Start" line, an "End" line and its caption, so a 5-picture
+# gallery came through as 11 slides and "  * 1" to "  * 5" (57 Start lines on one page in a 2026-11 run). A slide is kept
+# the first time its picture and caption appear; the Start and End lines and the pager after the gallery go. Pictures
+# that share a caption stay apart (a hot-fire gallery had three photos with one caption).
+_SLIDE_PICTURE = re.compile(r"^[ \t]*\[?[ \t]*!\[[^\]\n]*\]\(([^)\s]+)[^)\n]*\)(?:[ \t]*\]\([^)\n]*\))?[ \t]*$")
+_PAGER_LINE = re.compile(r"^[ \t]*[*-][ \t]+\d{1,2}[ \t]*$")
+
+
+def _nasa_gallery_once(text: str) -> str:
+    lines = (text or "").split("\n")
+
+    def slide_at(i):
+        return (i + 2 < len(lines) and lines[i + 1].strip() == "Start" and lines[i + 2].strip() == "End"
+                and _SLIDE_PICTURE.match(lines[i]) is not None)
+
+    if not any(slide_at(i) for i in range(len(lines))):
+        return text
+    out, seen, i = [], set(), 0
+    while i < len(lines):
+        if not slide_at(i):
+            out.append(lines[i])
+            i += 1
+            continue
+        while i < len(lines) and slide_at(i):
+            j = i + 3
+            while j < len(lines) and lines[j].strip() and not slide_at(j) and not _PAGER_LINE.match(lines[j]):
+                j += 1
+            key = (_image_key(_SLIDE_PICTURE.match(lines[i]).group(1)), " ".join(" ".join(lines[i + 3:j]).split()))
+            if key not in seen:
+                seen.add(key)
+                out.append(lines[i])
+                out.extend(lines[i + 3:j])
+            i = j
+        while i < len(lines) and _PAGER_LINE.match(lines[i]):
+            i += 1
+    return "\n".join(out)
+
+
+# NASA_VIDEO_PLAYER_V1 (tcs-workflows#394): a NASA Science video's Video.js player came through as text, from its
+# "To view this video please enable JavaScript" line (or "Video Player is loading.") through its caption-settings dialog
+# to "End of dialog window.". The span is cut when both ends are there, at most 6,000 characters apart.
+_VIDEO_PLAYER = re.compile(r"^[ \t]*(?:To view this video please enable JavaScript|Video Player is loading\.)[^\n]*\n"
+                           r"[\s\S]{0,6000}?^[ \t]*End of dialog window\.[ \t]*(?:\n|\Z)", re.MULTILINE)
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -1605,6 +1651,9 @@ def _site_post_process(url: str, content: str) -> str:
 
     # ---- nasa.gov / science.nasa.gov ----
     if host.endswith("nasa.gov"):
+        # NASA_GALLERY_V1 and NASA_VIDEO_PLAYER_V1 (tcs-workflows#394): each gallery slide once, and no player text.
+        out = _nasa_gallery_once(out)
+        out = _VIDEO_PLAYER.sub("", out)
         # Media Contact blocks at article end. Patterns:
         #   **Media Contact**
         #   **Media Contacts**
