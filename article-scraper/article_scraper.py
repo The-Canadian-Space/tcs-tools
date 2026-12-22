@@ -1403,6 +1403,40 @@ def _spaceq_paywall(text: str):
     return kept, cut_off
 
 
+# ERROR_PAGE_V1 (tcs-workflows#392): on 2026-12-12 a NASA story's URL gave NASA's "page not found" page ("The cosmic
+# object you were looking for has disappeared beyond the event horizon."). The scoped pass found no article, the
+# unscoped retry took the whole page, and an author got about 27,000 characters of NASA's menus, and pictures from
+# other stories, as the article. An error page is a failure (has_content false), never content:
+# - by its HTTP status (404, 410) where Crawl4AI reports one, when the site's selector found no article (the scoped pass
+#   was empty, or the body is the whole page). A body the selector found is kept whatever the status says;
+# - by its text, read only where an error page could be: a whole-page result, or a short body (WordPress themes put
+#   their "can't be found" text in the article's own element). A long article that quotes such a phrase keeps its text.
+_ERROR_PAGE_STATUS = {404: "HTTP 404, page not found", 410: "HTTP 410, page gone"}
+_ERROR_PAGE_TEXT = re.compile(
+    r"\byou were looking for has disappeared beyond the event horizon\b"   # NASA's 404 page
+    r"|\b(?:that|this) page can[\u2019']t be found\b|\bnothing was found at this location\b"   # WordPress themes
+    r"|^#{1,3}[ \t]*(?:error[ \t]*)?404(?:[ \t]*error)?"
+    r"(?:[ \t]*[-:\u2013\u2014|][ \t]*(?:page[ \t]+)?not[ \t]+found)?[ \t.!]*$"   # a heading that is only "404"
+    r"|^#{1,3}[ \t]*(?:oops[!.,]?[ \t]*)?(?:page|article|post|story)[ \t]+not[ \t]+found[ \t.!]*$"
+    r"|\b(?:the|this) page you(?:[\u2019']re| are| were)? (?:looking for|requested) (?:could not be found|"
+    r"cannot be found|can[\u2019']t be found|was not found|wasn[\u2019']t found|does not exist|doesn[\u2019']t exist|"
+    r"no longer exists)",
+    re.IGNORECASE | re.MULTILINE)
+ERROR_PAGE_TEXT_MAX_CHARS = 3000
+
+
+def _error_page_reason(status, content: str = "", whole_page: bool = False) -> str:
+    """ERROR_PAGE_V1 (tcs-workflows#392): why this result is an error page, or "" when it isn't one. content is the body
+    the result gave ("" when the scoped pass found none); whole_page says it's the whole page."""
+    if status in _ERROR_PAGE_STATUS and (whole_page or not content):
+        return _ERROR_PAGE_STATUS[status]
+    if content and (whole_page or len(content) < ERROR_PAGE_TEXT_MAX_CHARS):
+        m = _ERROR_PAGE_TEXT.search(content)
+        if m:
+            return "the page says it wasn't found (\"" + " ".join(m.group(0).split())[:80] + "\")"
+    return ""
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -2087,6 +2121,13 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     # body is the whole page. It goes into the result and the index entry, so the Healthcheck can flag it.
     scope, scope_reason = "article", ""
 
+    # ERROR_PAGE_V1 (tcs-workflows#392): no article, and the server says the page is missing. That page isn't
+    # mis-scoped, so the whole-page retry below is skipped.
+    why = _error_page_reason(getattr(res, "status_code", None), content) if res is not None and not content else ""
+    if why:
+        _log_event({"event": "scrape_error_page", "url": url, "reason": why, "phase": "primary"})
+        return _error_item(url, title, "Error page: " + why)
+
     # If scoped extraction yielded nothing, retry without target_elements
     # (lets Crawl4AI's default pruning filter try the full page)
     if not content:
@@ -2139,6 +2180,11 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
         matched = _selector_match_count(html, site["selector"])
         if matched == 0:
             scope, scope_reason = "whole_page", "selector_matched_nothing"
+    # ERROR_PAGE_V1 (tcs-workflows#392): the result that gave the body, by its status and its text.
+    why = _error_page_reason(getattr(res, "status_code", None), content, whole_page=scope == "whole_page")
+    if why:
+        _log_event({"event": "scrape_error_page", "url": url, "reason": why, "scope": scope})
+        return _error_item(url, title, "Error page: " + why)
     if scope == "whole_page":
         _log_event({"event": "scrape_whole_page", "url": url, "reason": scope_reason})
         # SPACEQ_NO_BODY_V1 (tcs-workflows#391): SpaceQ's subscriber-only pages (the "In Defence of Canada briefing")
