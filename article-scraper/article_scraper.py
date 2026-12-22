@@ -233,6 +233,13 @@ SITE_CONFIG = {
         # article came back in 7s with full content, vs 44s on a lucky
         # networkidle run and 121s (primary + fallback timeout) on a bad one.
         "wait": 3.0,
+        # NSF_IMAGE_SCOPE_V1 (tcs-workflows#393): NSF's own shop, forum and holiday banners sit outside the article and
+        # reached the image list: 35 times in 28 of 41 NSF files in a 2026-12 audit, every image there that was
+        # neither in the body nor the page's og:image. The list keeps the pictures inside any element the selector
+        # matches (as target_elements reads them), plus the og:image, the hero above the body.
+        "image_scope": "div.inner-post-entry, div.entry-content",
+        "image_scope_every": True,
+        "image_scope_hero": True,
     },
     "spaceflightnow.com": {
         "source": "Spaceflight Now",
@@ -1131,6 +1138,43 @@ def _images_in_scope(images: list, html: str, selector: str, url: str = "") -> l
     return kept
 
 
+def _images_in_article(images: list, html: str, selector: str, url: str = "", keep_hero: bool = False) -> list:
+    """NSF_IMAGE_SCOPE_V1 (tcs-workflows#393): IMAGE_SCOPE_V1 for a site with "image_scope_every": keep the pictures
+    inside ANY element the selector matches, as target_elements reads the body, matched by _image_key (so a size
+    variant counts), and with "image_scope_hero" the page's og:image too. With no bs4, or when the selector matches
+    nothing, the list is left as it is."""
+    if not images or not html or not selector:
+        return images
+    try:
+        from bs4 import BeautifulSoup
+        try:
+            soup = BeautifulSoup(html, "lxml")
+        except Exception:
+            soup = BeautifulSoup(html, "html.parser")
+        scopes = soup.select(selector)
+    except Exception:
+        return images
+    if not scopes:
+        _log_event({"event": "image_scope_unmatched", "url": url, "selector": selector})
+        return images
+    keys = set()
+    for el in scopes:
+        for tag in el.find_all(["img", "source"]):
+            for a in ("src", "data-src", "data-lazy-src", "data-orig-file"):
+                v = tag.get(a) or ""
+                if v and not v.startswith("data:"):
+                    keys.add(_image_key(v))
+            for a in ("srcset", "data-srcset"):
+                keys.update(_image_key(p.strip().split()[0]) for p in (tag.get(a) or "").split(",") if p.strip())
+    if keep_hero:
+        hero = extract_og_image(html)
+        if hero:
+            keys.add(_image_key(hero))
+    keys.discard("")
+    return [img for img in images
+            if _image_key((img.get("url", "") if isinstance(img, dict) else str(img)) or "") in keys]
+
+
 def _widest_srcset_url(value: str) -> str:
     """PLANETARY_SRCSET_V1 (tcs-workflows#244): the widest candidate of a srcset value ('url 200w, url 1200w'), or the
     densest ('url 1x, url 2x'). A lazy-load placeholder (data:) never wins. Candidates are split at the comma after a
@@ -1270,8 +1314,11 @@ def collect_images(result, body: str = "", seen_alts: dict = None) -> list:
     if seen_alts is not None:
         seen_alts.update({best[c][0]: best[c][3] for c in ordered})
     html = getattr(result, "html", "") or ""
-    image_scope = config_for(base_url).get("image_scope")
-    if image_scope:
+    site = config_for(base_url)
+    image_scope = site.get("image_scope")
+    if image_scope and site.get("image_scope_every"):
+        out = _images_in_article(out, html, image_scope, base_url, keep_hero=bool(site.get("image_scope_hero")))
+    elif image_scope:
         out = _images_in_scope(out, html, image_scope, base_url)
     if any(not i["alt"] for i in out):
         page_caps, body_caps = _html_captions(html), _body_captions(body)
@@ -1437,6 +1484,40 @@ def _error_page_reason(status, content: str = "", whole_page: bool = False) -> s
     return ""
 
 
+# NSF_PROMOS_V1 (tcs-workflows#393): NSF's own promo pictures change with each campaign (shop-nsf-mission-holidays-600,
+# website_banner_holidays, forum_holidays-1920x410, desktop_shop_BFCM, Starship_Flight_16_Patch_v2_Forum_Banner, in
+# 2026-11 and 12), so they're known by the words in the file name, by a banner's shape (a size in the name at least
+# four times as wide as tall: 1920x410), or by the "Shop NSF" alt. For the ones inside the article, which the image
+# scope keeps (one reached a body in 2026-11), and for a crawl without bs4. No article photo in the audited runs matched.
+_NSF_PROMO_WORD = re.compile(r"(?:^|[_\-.])(?:shop|banner|forum|bfcm)(?=[_\-.]|$)", re.IGNORECASE)
+_SIZE_IN_NAME = re.compile(r"[_-](\d{3,4})x(\d{2,4})(?=[_\-.])")
+
+
+def _nsf_promo(url: str, alt: str = "") -> bool:
+    name = re.sub(r"[?#].*$", "", url or "").rsplit("/", 1)[-1]
+    if _NSF_PROMO_WORD.search(name):
+        return True
+    if any(int(h) and int(w) >= 4 * int(h) for w, h in _SIZE_IN_NAME.findall(name)):
+        return True
+    return (alt or "").strip().lower().startswith("shop nsf")
+
+
+# SPN_SPONSOR_V1 (tcs-workflows#393): a SpaceNews podcast episode's page (Space Minds) ends with its sponsor's block: a
+# bold "This episode is sponsored by X" or "Sponsored by" line, the sponsor's logo, and its ad copy. In a 2026-12 audit
+# the logo was the only picture on three such pages, and the copy was in the body. The block starts at that line, after
+# the episode's own description ("In this episode ..."); a page without one isn't an episode, and keeps its text.
+_SPN_SPONSOR = re.compile(r"\n[ \t]*\*\*[ \t]*(?:This (?:episode|podcast) is sponsored by|Sponsored by)\b[^\n]*",
+                          re.IGNORECASE)
+
+
+def _spn_sponsor_start(text: str) -> int:
+    """Where a SpaceNews episode's sponsor block starts in the body, or -1."""
+    m = _SPN_SPONSOR.search(text or "")
+    if not m or not re.search(r"\bIn this episode\b", text[: m.start()], re.IGNORECASE):
+        return -1
+    return m.start()
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -1484,6 +1565,10 @@ def _site_post_process(url: str, content: str) -> str:
         m = re.search(r"\n+Media Contacts?:", out)
         if m:
             out = out[: m.start()].rstrip()
+        # SPN_SPONSOR_V1 (tcs-workflows#393): the episode's sponsor block, to the end.
+        cut = _spn_sponsor_start(out)
+        if cut >= 0:
+            out = out[:cut].rstrip()
 
         # (4) Paywall detection. SpaceNews paywalled articles show:
         #       ### To continue reading this article:
@@ -1621,6 +1706,9 @@ def _site_post_process(url: str, content: str) -> str:
         out = re.sub(r"(?m)^#{3,4} See Also[ \t]*\n(?:[ \t]*\*[ \t]+\[[^\n]*(?:\n|\Z))+", "", out)
         out = re.sub(r"(?m)^(?:\*\*|_)[ \t]*\n", "", out)
         out = re.sub(r"(?m)^Discover more[ \t]*\n(?:[A-Z][A-Za-z]*(?: [A-Za-z]+){0,4}[ \t]*\n){1,5}", "", out)
+        # NSF_PROMOS_V1 (tcs-workflows#393): a campaign banner in the body, linked or not.
+        out = re.sub(r"(?:\[[ \t]*)?!\[([^\]\n]*)\]\(([^)\s]+)[^)\n]*\)(?:[ \t]*\]\([^)\n]*\))?[ \t]*\n?",
+                     lambda m: "" if _nsf_promo(m.group(2), m.group(1)) else m.group(0), out)
         # NASASF_TAGS_V1 (2026-07-05 audit): trailing tag-link chain at article
         # end — pattern is 2+ consecutive [tag](url) links pointing at
         # /tag/... paths, no spaces between. Editorial nav, not content.
@@ -1947,6 +2035,9 @@ def _filter_cruft_images(url: str, images: list, seen_alts: dict = None) -> list
                 continue
             if any(m in alt for m in cruft_alt_markers):
                 continue
+            # NSF_PROMOS_V1 (tcs-workflows#393): the campaign banners, by name, shape or alt.
+            if _nsf_promo(u, alt) or (isinstance(img, dict) and _nsf_promo(u, img.get("alt", ""))):
+                continue
             filtered.append(img)
         return filtered
     if "spaceq.ca" in host:
@@ -2024,6 +2115,20 @@ def _drop_teaser_images(url: str, raw_markdown: str, images: list) -> list:
     if not teaser:
         return images
     return [i for i in images if re.sub(r"\?.*$", "", (i.get("url", "") if isinstance(i, dict) else str(i)) or "") not in teaser]
+
+
+def _drop_sponsor_images(url: str, raw_markdown: str, images: list) -> list:
+    """SPN_SPONSOR_V1 (tcs-workflows#393): the pictures in a SpaceNews episode's sponsor block (its logo) leave the image
+    list. The block is read in the raw markdown, before _site_post_process cuts it. With the list empty, SpaceNews's
+    og:image (the episode's own picture) is listed instead (NASA_OG_IMAGE_V1, spn-3)."""
+    if _host_for(url) != "spacenews.com" or not raw_markdown:
+        return images
+    start = _spn_sponsor_start(raw_markdown)
+    if start < 0:
+        return images
+    keys = {_image_key(u) for u in re.findall(r"!\[[^\]\n]*\]\(([^)\s]+)", raw_markdown[start:])}
+    keys.discard("")
+    return [i for i in images if _image_key((i.get("url", "") if isinstance(i, dict) else str(i)) or "") not in keys]
 
 
 def _selector_match_count(html: str, selector: str):
@@ -2289,6 +2394,7 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     seen_alts = {}   # IMAGE_OWN_ALT_V1: the old alt text, for the junk filters only
     images = _filter_cruft_images(url, _drop_teaser_images(url, raw_content, collect_images(res, content, seen_alts)),
                                   seen_alts)
+    images = _drop_sponsor_images(url, raw_content, images)   # SPN_SPONSOR_V1 (tcs-workflows#393)
     if _host_for(url) == "axiomspace.com":
         images = _axiom_images(images, html)
     if _host_for(url).endswith("esa.int"):
