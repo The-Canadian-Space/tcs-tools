@@ -1596,7 +1596,8 @@ _VIDEO_PLAYER = re.compile(r"^[ \t]*(?:To view this video please enable JavaScri
 # - NASA_SVS_CREDITS_V1: the "## Credits" table at the page's end: producers, editors, technical support and the public
 #   affairs officer, each linked to the studio's people search. The heading and the table go. A markdown table has no
 #   blank lines, so it ends at the first blank line, and text after one stays.
-# Only studio pages: other NASA Science pages can show a "Show downloads" list too, and keep it.
+# The download lists go on every science.nasa.gov page: a mission story can show one too (1 file in the runs kept on
+# 2026-12-22, an .mp4 and a .gif). The credits table goes only on studio pages, the only ones that have it.
 _SVS_DOWNLOADS = re.compile(r"^[ \t]*Show downloads[ \t]*\n(?:[ \t]*Downloads[ \t]*(?:\n|\Z))?"
                             r"(?:(?:[ \t]*\n)*[ \t]*[*-][ \t]+\[[^\n]*\]\([^\n]*(?:\n|\Z))*(?:[ \t]*\n)*", re.MULTILINE)
 _SVS_CREDITS = re.compile(r"^[ \t]*#{1,6}[ \t]*Credits[ \t]*\n(?:[ \t]*\n)*[ \t]*\|[^\n]*(?:\n[ \t]*\S[^\n]*)*",
@@ -1607,10 +1608,10 @@ def _nasa_svs_page(url: str) -> bool:
     return _host_for(url) == "science.nasa.gov" and urlparse(url).path.startswith("/svs/")
 
 
-def _nasa_svs_chrome(text: str) -> str:
-    """NASA_SVS_DOWNLOADS_V1 and NASA_SVS_CREDITS_V1 (tcs-workflows#406): a studio page without its download lists and
-    its credits table. A cut between two parts of the text leaves one blank line."""
-    for pattern in (_SVS_DOWNLOADS, _SVS_CREDITS):
+def _nasa_svs_chrome(text: str, credits: bool = True) -> str:
+    """NASA_SVS_DOWNLOADS_V1 and NASA_SVS_CREDITS_V1 (tcs-workflows#406): the page without its download lists and, with
+    credits (a studio page), without its credits table. A cut between two parts of the text leaves one blank line."""
+    for pattern in ((_SVS_DOWNLOADS, _SVS_CREDITS) if credits else (_SVS_DOWNLOADS,)):
         m = pattern.search(text or "")
         while m:
             before, after = text[: m.start()].rstrip(), text[m.end():].lstrip("\n")
@@ -1711,9 +1712,10 @@ def _site_post_process(url: str, content: str) -> str:
         # NASA_GALLERY_V1 and NASA_VIDEO_PLAYER_V1 (tcs-workflows#394): each gallery slide once, and no player text.
         out = _nasa_gallery_once(out)
         out = _VIDEO_PLAYER.sub("", out)
-        # NASA_SVS_DOWNLOADS_V1 and NASA_SVS_CREDITS_V1 (tcs-workflows#406): a studio page's file lists and credits.
-        if _nasa_svs_page(url):
-            out = _nasa_svs_chrome(out)
+        # NASA_SVS_DOWNLOADS_V1 and NASA_SVS_CREDITS_V1 (tcs-workflows#406): NASA Science's file lists; a studio page's
+        # credits too.
+        if _host_for(url) == "science.nasa.gov":
+            out = _nasa_svs_chrome(out, credits=_nasa_svs_page(url))
         # Media Contact blocks at article end. Patterns:
         #   **Media Contact**
         #   **Media Contacts**

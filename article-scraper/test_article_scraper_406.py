@@ -11,7 +11,7 @@ page):
   video's own caption after them stays;
 - the "## Credits" table at the end (producers, editors, the public affairs officer). It goes.
 The page's own text stays: its summary, the interview details and questions, and each video's caption. Other NASA
-pages are untouched, though some NASA Science stories show a "Show downloads" list too.
+Science pages lose a "Show downloads" list too, but keep everything else; nasa.gov pages are untouched.
 
 The fixtures are cut down from a real studio page's markdown (NASA's text is public domain); the people's names and the
 file names are made up. RealRunFilesTests reads copies of real scraper runs when TCS_SCRAPER_RUNS names a folder of
@@ -174,13 +174,16 @@ class SvsPageTests(unittest.TestCase):
             with self.subTest(bit=bit):
                 self.assertIn(bit, out)
 
-    def test_other_nasa_pages_untouched(self):
+    def test_other_nasa_science_pages_lose_only_the_lists(self):
         body = SUMMARY + DOWNLOADS + CAPTION + CREDITS
         for url in ('https://science.nasa.gov/missions/a-made-up-mission/a-made-up-story/',
-                    'https://www.nasa.gov/image-article/a-made-up-story/',
                     'https://science.nasa.gov/a-made-up-page-about-svs/'):
             with self.subTest(url=url):
-                self.assertEqual(_post(body, url), body)
+                self.assertEqual(_post(body, url), SUMMARY.rstrip() + '\n\n' + CAPTION + CREDITS)
+
+    def test_nasa_gov_pages_untouched(self):
+        body = SUMMARY + DOWNLOADS + CAPTION + CREDITS
+        self.assertEqual(_post(body, 'https://www.nasa.gov/image-article/a-made-up-story/'), body)
 
     def test_other_sites_untouched(self):
         body = SUMMARY + DOWNLOADS + CAPTION + CREDITS
@@ -224,23 +227,29 @@ class RealRunFilesTests(unittest.TestCase):
                         self.assertIn(line.rstrip(), out)
         self.assertTrue(n)
 
-    def test_other_nasa_files_are_untouched_by_the_rule(self):
-        # The rule is for studio pages only: a NASA Science story with a "Show downloads" list keeps it.
+    def test_other_nasa_files_lose_only_their_download_lists(self):
+        # Outside the studio the rule cuts only a "Show downloads" list: a file without one is unchanged, and a file
+        # with one keeps every other line.
         saved, n, lists = A._nasa_svs_chrome, 0, 0
         try:
             for url, body in _nasa_files():
                 if A._nasa_svs_page(url):
                     continue
                 n += 1
-                lists += 'Show downloads' in body
                 with_rule = A._site_post_process(url, body)
-                A._nasa_svs_chrome = lambda text: text
+                A._nasa_svs_chrome = lambda text, credits=True: text
                 without = A._site_post_process(url, body)
                 A._nasa_svs_chrome = saved
                 with self.subTest(url=url):
-                    self.assertEqual(with_rule, without)
-                    if 'Show downloads' in body:
-                        self.assertIn('Show downloads', with_rule)
+                    if 'Show downloads' not in body:
+                        self.assertEqual(with_rule, without)
+                        continue
+                    lists += 1
+                    self.assertNotRegex(with_rule, r'(?m)^(?:Show downloads|Downloads)\s*$')
+                    listed = re.findall(r'(?m)^[ \t]*[*-][ \t]+\[[^\n]*$', without[without.index('Show downloads'):])
+                    for line in without.split('\n'):
+                        if line.strip() and line not in listed and not re.match(r'\s*(?:Show downloads|Downloads)\s*$', line):
+                            self.assertIn(line.rstrip(), with_rule)
         finally:
             A._nasa_svs_chrome = saved
         self.assertTrue(n and lists)
