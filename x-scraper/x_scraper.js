@@ -164,6 +164,15 @@ function isAuthError(message) {
   return /401|403|unauthorized|forbidden/i.test(String(message || ''));
 }
 
+// The HTTP status of an auth error: rettiwt's e.status, else the one in the
+// message ("Request failed with status code 403"). null when neither says.
+function authStatus(e) {
+  const s = Number(e && e.status);
+  if (s === 401 || s === 403) return s;
+  const m = String((e && e.message) || '').match(/\b(401|403)\b/);
+  return m ? Number(m[1]) : null;
+}
+
 // Same retry rules as searchWithRetry, fewer attempts.
 async function timelineWithRetry(rettiwt, userId, count, cursor, maxAttempts = TIMELINE_MAX_ATTEMPTS) {
   let lastErr;
@@ -280,8 +289,24 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       result = await searchWithRetry(rettiwt, filter, PAGE_SIZE, cursor);
     } catch (e) {
       const searchError = `Search failed on page ${page}: ${e.message}`;
-      // Auth errors stay errors: the timeline needs the same session.
-      if (page === 1 && collected.length === 0 && !isAuthError(e.message)) {
+      // SEARCH_GATE_V1 (tcs-workflows#411): when X sends the gate error with
+      // no data at all, rettiwt throws it instead of passing it on.
+      if (ctx.gate) ctx.gate.recordError(e);
+      // SEARCH_REFUSED_V1 (tcs-workflows#411, 2026-12-24). Auth errors used to
+      // stay errors ("the timeline needs the same session"). But on some days
+      // search answered our suspended burner with 403 while its timelines
+      // still read, so auth_failed went true and the blogs said the apiKey was
+      // dead: the wrong fix. Now the timeline is tried here too. If it reads,
+      // the feed is OK and keeps search_refused; if it is refused as well, the
+      // feed errors as before (search error first) and auth_failed stays true.
+      if (page === 1 && collected.length === 0 && isAuthError(e.message)) {
+        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError: ctx.searchError || searchError });
+        if (fb.error) return fb;
+        ctx.searchDown = true;
+        ctx.searchError = ctx.searchError || searchError;
+        return { ...fb, search_refused: true, search_refused_status: authStatus(e) };
+      }
+      if (page === 1 && collected.length === 0) {
         ctx.searchDown = true;
         ctx.searchError = ctx.searchError || searchError;
         return fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx);
@@ -372,6 +397,197 @@ async function fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx) {
       via: 'timeline',
     };
   }
+}
+
+// ─────────────────────────────────────────────────────────────────
+// Account check (tcs-workflows#411)
+// ─────────────────────────────────────────────────────────────────
+
+// tcs-workflows#411 (2026-12-24): the burner account was suspended, and no run
+// said it was. Search answered it with 0 tweets (or, some days, 403) while the
+// timelines still read; the 403 days set auth_failed and the blogs said "the
+// apiKey is dead", which a new key doesn't fix. Two checks now name it:
+// ACCOUNT_CHECK_V1 asks X about the burner as a guest, and SEARCH_GATE_V1
+// keeps the error X puts next to search's answer.
+const BURNER_DOCS = 'https://docs.thecanadian.space/infrastructure/burner-accounts/';
+// X's name for the gate that turns suspended accounts away from search (12-24).
+const SUSPENDED_GATE = 'LatestTabSrpDenySuspendedUsers';
+const GATE_MAX_MESSAGES = 10;
+// Each account-check call gets this long: the check must not hold up the feeds.
+const ACCOUNT_CHECK_TIMEOUT_MS = 20000;
+
+// SEARCH_GATE_V1 (tcs-workflows#411, 2026-12-24). As the suspended burner,
+// search answers HTTP 200 with a partial `data` and
+//   errors: [{ message: "InvalidArgument: ProductDisabled: Closed gate stopped
+//   execution of the pipeline (LatestTabSrpDenySuspendedUsers)", ... }]
+// rettiwt-api 7.2.1 throws only when `data` is empty, so tweet.search returns
+// an empty list and the error is lost. rettiwt calls `responseMiddleware` with
+// each successful response, so the session client gets `middleware` below and
+// this run-level collector keeps the messages. It reads only `response.data`:
+// the headers and config carry the session's cookies. It never throws: a throw
+// there would turn a good answer into an error inside rettiwt.
+function createSearchGate() {
+  const gate = {
+    messages: [],
+    suspendedMessage: null,
+    closedMessage: null,
+    record(data) {
+      const errors = data && Array.isArray(data.errors) ? data.errors : [];
+      for (const err of errors) {
+        const full = String((err && err.message) || '');
+        if (!full) continue;
+        const msg = full.slice(0, 200);
+        if (full.includes(SUSPENDED_GATE) && !gate.suspendedMessage) gate.suspendedMessage = msg;
+        if (/closed gate/i.test(full) && !gate.closedMessage) gate.closedMessage = msg;
+        if (!gate.messages.includes(msg) && gate.messages.length < GATE_MAX_MESSAGES) gate.messages.push(msg);
+      }
+    },
+    // A search error rettiwt threw (the gate with no data): kept only when it
+    // is a gate, so ordinary failures stay out of x_errors.
+    recordError(e) {
+      try {
+        const errors = [{ message: e && e.message }];
+        if (e && Array.isArray(e.details)) errors.push(...e.details.map((d) => ({ message: d && d.message })));
+        if (errors.some((x) => /closed gate|LatestTabSrpDeny/i.test(String(x.message || '')))) gate.record({ errors });
+      } catch { /* the check is extra */ }
+    },
+    middleware(response) {
+      try {
+        gate.record(response && response.data);
+      } catch { /* the check is extra */ }
+    },
+  };
+  return gate;
+}
+
+// An error as one short line: its message, e.status and X's error codes from
+// e.details. Never the headers or config (cookies).
+function describeError(e) {
+  const msg = String((e && e.message) || e || 'unknown error').slice(0, 200);
+  const parts = [];
+  const status = e && e.status;
+  if (status && !msg.includes(String(status))) parts.push(`HTTP ${status}`);
+  const codes = e && Array.isArray(e.details)
+    ? e.details.map((d) => d && d.code).filter((c) => c !== undefined && c !== null)
+    : [];
+  if (codes.length > 0) parts.push(`X code${codes.length > 1 ? 's' : ''} ${codes.join(', ')}`);
+  return parts.length > 0 ? `${msg}; ${parts.join('; ')}` : msg;
+}
+
+function withTimeout(op, ms, what) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    const after = ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`;
+    timer = setTimeout(() => reject(new Error(`${what} timed out after ${after}`)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([Promise.resolve().then(op), limit]).finally(() => clearTimeout(timer));
+}
+
+// The guest lookup's body, mapped. Tested 12-24: a suspended account gives
+// { data: { user: { result: { __typename: "UserUnavailable", reason:
+// "Suspended", message: "User is suspended" } } } }, a healthy one
+// __typename "User", and a handle that doesn't exist { data: {} }.
+function readGuestAnswer(body) {
+  if (!body || typeof body !== 'object' || !body.data || typeof body.data !== 'object') {
+    return { guest: 'error', error: "X's answer had no data" };
+  }
+  const result = body.data.user && body.data.user.result;
+  if (!result) return { guest: 'not_found' };
+  const type = String(result.__typename || '');
+  if (type === 'User') return { guest: 'User' };
+  if (type === 'UserUnavailable' && /^suspended$/i.test(String(result.reason || ''))) {
+    return { guest: 'Suspended', message: String(result.message || '').slice(0, 200) || null };
+  }
+  const reason = result.reason ? ` (${String(result.reason).slice(0, 80)})` : '';
+  return { guest: 'error', error: `unexpected answer: ${type || 'no type'}${reason}` };
+}
+
+// ACCOUNT_CHECK_V1 (tcs-workflows#411, 2026-12-24). Once per run, before the
+// feeds: the burner's handle from its own session, then the same handle
+// looked up as a guest (no apiKey), which is how X shows the account to
+// everyone. Suspended accounts still read their own details and timelines, so
+// only the guest view says "Suspended". `user.details(handle)` gives
+// undefined for both suspended and missing accounts, so this uses the raw
+// request and reads only its `.data` (headers and config carry cookies).
+// guestSource: a guest client, or a function that makes one (main passes
+// `() => new Rettiwt()`); none = no check. Never throws.
+async function checkAccount(rettiwt, guestSource, timeoutMs = ACCOUNT_CHECK_TIMEOUT_MS) {
+  const acct = { handle: null, guest: 'skipped', guest_error: null, guest_message: null, own_error: null, why: null };
+  if (!guestSource) {
+    acct.why = 'no guest client';
+    return acct;
+  }
+  try {
+    const me = await withTimeout(() => rettiwt.user.details(), timeoutMs, 'its own account lookup');
+    acct.handle = me && me.userName ? String(me.userName) : null;
+    if (!acct.handle) acct.own_error = 'no handle in the answer';
+  } catch (e) {
+    acct.own_error = describeError(e);
+  }
+  if (!acct.handle) {
+    acct.why = `its own account lookup failed: ${acct.own_error}`;
+    return acct;
+  }
+  try {
+    const res = await withTimeout(() => {
+      const guest = typeof guestSource === 'function' ? guestSource() : guestSource;
+      return guest.user.request('USER_DETAILS_BY_USERNAME', { id: acct.handle });
+    }, timeoutMs, 'the guest lookup');
+    const answer = readGuestAnswer(res ? res.data : undefined);
+    acct.guest = answer.guest;
+    if (answer.message) acct.guest_message = answer.message;
+    if (answer.error) acct.guest_error = answer.error;
+  } catch (e) {
+    acct.guest = 'error';
+    acct.guest_error = describeError(e);
+  }
+  if (acct.guest === 'not_found') acct.why = `@${acct.handle} was not found as guest`;
+  if (acct.guest === 'error') acct.why = `the guest lookup failed: ${acct.guest_error}`;
+  return acct;
+}
+
+// The run's account_state, account_reason and account_check. Precedence:
+// suspended beats refused, refused beats unknown, and ok only when the guest
+// check says User, no search gate closed and nothing was refused.
+//   refused = auth_failed (401/403 on search and the timeline).
+//   searchRefusedStatus = a 401/403 from search when the timeline still read.
+//   timelineTweets = tweets this run still read from timelines (null: say nothing).
+function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, timelineTweets = null }) {
+  const suspended = acct.guest === 'Suspended' || !!gate.suspendedMessage;
+  const gateClosed = !!(gate.suspendedMessage || gate.closedMessage);
+  let state = 'unknown';
+  if (acct.guest === 'User' && !gateClosed && !searchRefusedStatus) state = 'ok';
+  if (authFailed) state = 'refused';
+  if (suspended) state = 'suspended';
+
+  let reason = null;
+  if (state === 'suspended') {
+    const who = acct.handle ? `X burner @${acct.handle}` : 'X burner';
+    const evidence = acct.guest === 'Suspended'
+      ? `X says "${acct.guest_message || 'Suspended'}"`
+      : `X search turns it away as a suspended account: ${SUSPENDED_GATE}`;
+    reason = `${who} is suspended (${evidence}). A new key won't help: make a new burner account. ${BURNER_DOCS}`;
+    if (timelineTweets !== null) {
+      reason += ` This run still got ${timelineTweets} tweet${timelineTweets === 1 ? '' : 's'} from timelines.`;
+    }
+  } else if (state === 'refused') {
+    reason = "X refused the burner's session (401/403) on search and the timeline: the key is dead or the account is locked. " +
+      `Run rettiwt_probe.js, then a new key or a new account: ${BURNER_DOCS}`;
+  } else if (state === 'unknown') {
+    const whys = [];
+    if (acct.why) whys.push(acct.why);
+    if (gateClosed) whys.push(`X search said: ${gate.closedMessage}`);
+    if (searchRefusedStatus) whys.push(`X search refused the session with HTTP ${searchRefusedStatus}, though the timelines read`);
+    reason = `Couldn't check the X burner's account (${whys.join('; ') || 'no clear answer'}).`;
+  }
+
+  const check = { guest: acct.guest };
+  if (acct.guest_error) check.guest_error = acct.guest_error;
+  if (acct.own_error) check.own_error = acct.own_error;
+  if (gate.suspendedMessage || gate.closedMessage) check.search_gate = gate.suspendedMessage || gate.closedMessage;
+  if (gate.messages.length > 0) check.x_errors = [...gate.messages];
+  return { state, reason, handle: acct.handle, check };
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -489,9 +705,12 @@ async function main() {
   const cfg = parseInput();
   const apiKey = loadApiKey();
 
+  // SEARCH_GATE_V1 (tcs-workflows#411): the session client hands every
+  // successful answer to the gate, which keeps X's error messages.
+  const gate = createSearchGate();
   let rettiwt;
   try {
-    rettiwt = new Rettiwt({ apiKey });
+    rettiwt = new Rettiwt({ apiKey, responseMiddleware: gate.middleware });
   } catch (e) {
     // apiKey malformed or rejected at construction time — burner is dead.
     const out = {
@@ -502,13 +721,21 @@ async function main() {
       suspected_auth_issue: false,
       error_count: 1,
       error: `Rettiwt init failed: ${e.message}`,
+      // tcs-workflows#411, additive. No call was made, so X wasn't asked.
+      account_state: 'refused',
+      account_handle: null,
+      account_reason: `Rettiwt couldn't start with the burner's apiKey (${String(e.message).slice(0, 200)}): the key is broken. ` +
+        `Run rettiwt_probe.js, then a new key or a new account: ${BURNER_DOCS}`,
+      account_check: { guest: 'skipped' },
       feeds: [],
     };
     process.stdout.write(JSON.stringify(out));
     return;
   }
 
-  const out = await runFeeds(rettiwt, cfg);
+  // ACCOUNT_CHECK_V1 (tcs-workflows#411): the guest client is made inside the
+  // check, so a failure there only makes the account state unknown.
+  const out = await runFeeds(rettiwt, cfg, { gate, guest: () => new Rettiwt() });
   const results = out.feeds;
   const fileMode = !!cfg.run_id;
   const authFailed = out.auth_failed;
@@ -559,10 +786,26 @@ async function main() {
 
 // Scrapes every feed and builds the stdout object (everything but the index
 // upsert). Split out of main() so the tests can drive it with a fake client.
-async function runFeeds(rettiwt, cfg) {
+// opts (tcs-workflows#411, all optional):
+//   gate:  the createSearchGate() whose middleware the session client was
+//          built with (none = a fresh one that only sees thrown gate errors);
+//   guest: a guest client, or a function that makes one, for ACCOUNT_CHECK_V1
+//          (none = the account check is skipped, as in the older tests);
+//   accountCheckTimeoutMs: per account-check call.
+async function runFeeds(rettiwt, cfg, opts = {}) {
   const startDate = new Date(Date.now() - cfg.since_days * 24 * 60 * 60 * 1000);
   const fileMode = !!cfg.run_id;
-  const ctx = { searchDown: false, searchError: null };
+  const gate = opts.gate || createSearchGate();
+  const ctx = { searchDown: false, searchError: null, gate };
+
+  // ACCOUNT_CHECK_V1 (tcs-workflows#411): once, before the feeds. It never
+  // throws and never stops them being read.
+  let acct;
+  try {
+    acct = await checkAccount(rettiwt, opts.guest, opts.accountCheckTimeoutMs);
+  } catch (e) {
+    acct = { handle: null, guest: 'error', guest_error: describeError(e), guest_message: null, own_error: null, why: `the account check failed: ${describeError(e)}` };
+  }
 
   const results = [];
   for (const feed of cfg.feeds) {
@@ -604,6 +847,11 @@ async function runFeeds(rettiwt, cfg) {
       entry.covered_since = scraped.covered_since || null;
     }
     if (scraped.search_empty) entry.search_empty = true;
+    // tcs-workflows#411, additive: search said 401/403 and the timeline read.
+    if (scraped.search_refused) {
+      entry.search_refused = true;
+      entry.search_refused_status = scraped.search_refused_status ?? null;
+    }
     if ('timeline_checked' in scraped) entry.timeline_checked = scraped.timeline_checked;
     if (scraped.timeline_check_error) entry.timeline_check_error = scraped.timeline_check_error;
 
@@ -664,6 +912,31 @@ async function runFeeds(rettiwt, cfg) {
     feeds: results,
     index: null,
   };
+
+  // tcs-workflows#411, additive: what state the burner account is in, and
+  // what to do about it. auth_failed keeps its meaning: a suspended burner
+  // whose timelines read does not set it (the blogs drop every tweet on it).
+  try {
+    const refusedFeed = results.find(r => r.search_refused);
+    const verdict = accountVerdict({
+      acct,
+      gate,
+      authFailed,
+      searchRefusedStatus: refusedFeed ? (refusedFeed.search_refused_status || '401/403') : null,
+      timelineTweets: results
+        .filter(r => r.via === 'timeline' && !r.error)
+        .reduce((s, r) => s + (r.tweet_count || 0), 0),
+    });
+    out.account_state = verdict.state;
+    out.account_handle = verdict.handle;
+    out.account_reason = verdict.reason;
+    out.account_check = verdict.check;
+  } catch (e) {
+    out.account_state = 'unknown';
+    out.account_handle = acct.handle || null;
+    out.account_reason = `Couldn't check the X burner's account (${describeError(e)}).`;
+    out.account_check = { guest: acct.guest || 'error' };
+  }
   return out;
 }
 
@@ -673,8 +946,13 @@ export {
   scrapeFeed,
   buildFeedMarkdown,
   runFeeds,
+  createSearchGate,
+  checkAccount,
+  readGuestAnswer,
+  accountVerdict,
   PAGE_SIZE,
   TIMELINE_MAX_PAGES,
+  BURNER_DOCS,
 };
 
 // Run only as a script (`node x_scraper.js <b64>`), not when the tests import it.

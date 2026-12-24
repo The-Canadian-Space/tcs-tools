@@ -1,6 +1,7 @@
-// tcs-workflows#296: mutation check for x_scraper.test.mjs. Each mutant breaks one rule of the timeline fallback;
-// the tests must fail for every one. Run in a folder holding x_scraper.js, x_scraper.test.mjs, package.json and a
-// node_modules with rettiwt-api:  node mutants296.cjs
+// tcs-workflows#296: mutation check for x_scraper.test.mjs. Each mutant breaks one rule of the timeline fallback
+// (and, since #411, of the account check, the search gate and 401/403 from search); the tests must fail for every
+// one. Run in a folder holding x_scraper.js, x_scraper.test.mjs, package.json and a node_modules with rettiwt-api:
+//   node mutants296.cjs
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -11,7 +12,8 @@ const MUTANTS = [
   ['no date window', '      if (created < startDate) continue;\n', ''],
   ['no end-of-window stop', 'batch.length === 0 || ownInWindow === 0 || !next', 'batch.length === 0 || !next'],
   ['later feeds still search', '  if (ctx.searchDown) return fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx);\n', ''],
-  ['falls back on auth errors', ' && !isAuthError(e.message)) {', ') {'],
+  // #411 reversed the old 'falls back on auth errors' rule: now the mutant is skipping the timeline on 401/403.
+  ['#411 auth errors skip the timeline again', '      if (page === 1 && collected.length === 0 && isAuthError(e.message)) {\n', "      if (page === 1 && collected.length === 0 && isAuthError(e.message)) {\n        return { tweets: collected, error: searchError, via: 'search' };\n"],
   ['no newest-first sort', '  collected.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));\n', ''],
   ['never partial', '  const partial = !reachedEnd && collected.length < cap;', '  const partial = false;'],
   ['covered_since from page 1', '    if (pageOldest) lastPageOldest = pageOldest;', '    if (pageOldest && !lastPageOldest) lastPageOldest = pageOldest;'],
@@ -22,15 +24,32 @@ const MUTANTS = [
   ['phrases need exact spaces', ".replace(/\\s+/g, '\\\\s+'));", '));'],
   ['runs main() on import', 'if (isMainModule()) {', 'if (true) {'],
   ['no coverage note', "    md += `> Coverage note:", "    md += ``; void `"],
-  ['search_down never set', '        ctx.searchDown = true;\n        ctx.searchError = ctx.searchError || searchError;\n', '        ctx.searchError = ctx.searchError || searchError;\n'],
+  ['search_down never set', '        ctx.searchDown = true;\n        ctx.searchError = ctx.searchError || searchError;\n        return fromTimeline(', '        ctx.searchError = ctx.searchError || searchError;\n        return fromTimeline('],
   ['no empty-search check', '  if (collected.length === 0) {\n    try {\n      const fb = await timelineFallback', '  if (false) {\n    try {\n      const fb = await timelineFallback'],
   ['empty search does not mark search down', '        ctx.searchDown = true;\n        ctx.searchError = ctx.searchError ||\n          `Search returned', '        ctx.searchError = ctx.searchError ||\n          `Search returned'],
   ['no RT-text check', "      if (t.retweetedTweet || /^RT @\\w{1,15}:/.test(t.fullText || '')) continue;", '      if (t.retweetedTweet) continue;'],
   ['page cap ignored', 'while (collected.length < cap && pages < TIMELINE_MAX_PAGES) {', 'while (collected.length < cap && pages < TIMELINE_MAX_PAGES + 3) {'],
+  // tcs-workflows#411
+  ['#411 search_refused not kept', 'return { ...fb, search_refused: true', 'return { ...fb, search_refused: false'],
+  ['#411 a refused timeline still counts as read', '        if (fb.error) return fb;\n', ''],
+  ['#411 refused search never marks search_down', '        ctx.searchDown = true;\n        ctx.searchError = ctx.searchError || searchError;\n        return { ...fb', '        ctx.searchError = ctx.searchError || searchError;\n        return { ...fb'],
+  ['#411 gate ignores the suspended marker', 'if (full.includes(SUSPENDED_GATE) && !gate.suspendedMessage)', 'if (false && !gate.suspendedMessage)'],
+  ['#411 thrown gate errors not kept', '      if (ctx.gate) ctx.gate.recordError(e);\n', ''],
+  ['#411 middleware can throw', '      try {\n        gate.record(response && response.data);\n      } catch { /* the check is extra */ }', '      gate.record(response.data);'],
+  ['#411 middleware reads the headers', 'gate.record(response && response.data);', 'gate.record(response && (response.headers, response.data));'],
+  ['#411 guest lookup reads the headers', 'readGuestAnswer(res ? res.data : undefined)', 'readGuestAnswer(res ? (res.headers, res.data) : undefined)'],
+  ['#411 guest Suspended ignored', "if (type === 'UserUnavailable' && /^suspended$/i", "if (false && /^suspended$/i"],
+  ['#411 refused beats suspended', "  if (authFailed) state = 'refused';\n  if (suspended) state = 'suspended';", "  if (suspended) state = 'suspended';\n  if (authFailed) state = 'refused';"],
+  ['#411 ok despite a search refusal', " && !searchRefusedStatus) state = 'ok';", ") state = 'ok';"],
+  ['#411 ok despite a closed gate', "&& !gateClosed && ", '&& '],
+  ['#411 ok without the guest saying User', "if (acct.guest === 'User' && !gateClosed", "if (acct.guest !== 'Suspended' && !gateClosed"],
+  ['#411 suspended sets auth_failed', '    out.account_state = verdict.state;\n', "    out.account_state = verdict.state;\n    if (verdict.state === 'suspended') out.auth_failed = true;\n"],
+  ['#411 no timeout on the account check', 'Promise.race([Promise.resolve().then(op), limit])', 'Promise.resolve().then(op)'],
 ];
 const dir = fs.mkdtempSync(path.join(process.cwd(), 'mut-'));
 for (const f of ['x_scraper.test.mjs', 'package.json']) fs.copyFileSync(f, path.join(dir, f));
-fs.symlinkSync(fs.realpathSync('node_modules'), path.join(dir, 'node_modules'));
+// 'junction': a plain symlink needs admin rights on Windows; other systems ignore the type (#411).
+fs.symlinkSync(fs.realpathSync('node_modules'), path.join(dir, 'node_modules'), 'junction');
 let caught = 0;
 for (const [name, from, to] of MUTANTS) {
   const n = SRC.split(from).length - 1;
