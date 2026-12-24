@@ -16,7 +16,10 @@
  * runs: the burner's own handle looked up as a guest (ACCOUNT_CHECK_V1) and
  * the error X puts next to search's answer (SEARCH_GATE_V1). A from:NASA
  * search with 0 tweets in 3 days now counts as a failure: NASA posts daily,
- * and our suspended burner got exactly that answer.
+ * and our suspended burner got exactly that answer. X's error codes count as
+ * in the scraper (X_CODES_V1): 64 on any call = suspended, 326 = locked,
+ * 32/89/215 = dead key (both refused). When X refuses even the own-account
+ * lookup, the handle comes from the scraper's .burner-handle (read only).
  *
  * How to read it:
  *   - account: suspended                             -> make a new burner
@@ -33,7 +36,7 @@ import { Rettiwt, TweetFilter } from 'rettiwt-api';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createSearchGate, checkAccount, accountVerdict } from './x_scraper.js';
+import { createSearchGate, checkAccount, accountVerdict, createXCodes, fileHandleStore, HANDLE_PATH } from './x_scraper.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const AUTH_PATH = join(__dirname, '.rettiwt-auth');
@@ -41,14 +44,24 @@ const AUTH_PATH = join(__dirname, '.rettiwt-auth');
 const ACCOUNT = 'NASAAdmin';
 const TWEET_ID = '2079372476409082042';
 
+// X_CODES_V1 (tcs-workflows#411): the X error codes of every failed call,
+// classified as in x_scraper.js (64 = suspended, 326 = locked, 32/89/215 =
+// dead key). At 14:21Z on 12-24 every call of the suspended burner got 403
+// with code 64.
+const xCodes = createXCodes();
+
 function walkError(e) {
   const chain = [];
   let cur = e;
   let depth = 0;
   while (cur && depth < 6) {
     const node = { name: cur.name, message: cur.message, code: cur.code };
-    // rettiwt's own errors carry the HTTP status here (tcs-workflows#411).
+    // rettiwt's own errors carry the HTTP status and X's codes here (tcs-workflows#411).
     if (typeof cur.status === 'number') node.status = cur.status;
+    if (Array.isArray(cur.details)) {
+      const codes = cur.details.map((d) => d && d.code).filter((c) => c !== undefined && c !== null);
+      if (codes.length > 0) node.x_codes = codes;
+    }
     if (cur.response) {
       node.response = {
         status: cur.response.status,
@@ -85,6 +98,7 @@ async function probe(label, op) {
     const result = await op();
     return { label, ok: true, ms: Date.now() - start, summary: summarize(result), result };
   } catch (e) {
+    xCodes.record(e);
     return { label, ok: false, ms: Date.now() - start, errorChain: walkError(e) };
   }
 }
@@ -140,8 +154,15 @@ async function main() {
   results.push(await probe('user.details() OWN', () => rettiwt.user.details()));
 
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): our own handle, looked up as a guest.
-  const acct = await checkAccount(rettiwt, () => new Rettiwt());
+  // When X refuses even the own lookup, the scraper's last known handle
+  // (.burner-handle) stands in. The probe only reads that file.
+  const handleFile = fileHandleStore(HANDLE_PATH);
+  const acct = await checkAccount(rettiwt, () => new Rettiwt(), {
+    xCodes,
+    handleStore: { read: () => handleFile.read(), write: () => {} },
+  });
   const guestSummary = { handle: acct.handle, guest: acct.guest };
+  if (acct.handle_cached) guestSummary.handle_cached = true;
   if (acct.guest_error) guestSummary.guest_error = acct.guest_error;
   if (acct.own_error) guestSummary.own_error = acct.own_error;
   results.push({ label: 'guest USER_DETAILS_BY_USERNAME(own handle) [the #411 account check]', ok: acct.guest === 'User', summary: guestSummary });
@@ -155,6 +176,7 @@ async function main() {
     gate,
     authFailed: searchRefused !== null && timelineRefused !== null,
     searchRefusedStatus: searchRefused,
+    xCodes: xCodes.list(),
   });
   let state = verdict.state;
   let reason = verdict.reason;

@@ -39,12 +39,24 @@ const MUTANTS = [
   ['#411 middleware reads the headers', 'gate.record(response && response.data);', 'gate.record(response && (response.headers, response.data));'],
   ['#411 guest lookup reads the headers', 'readGuestAnswer(res ? res.data : undefined)', 'readGuestAnswer(res ? (res.headers, res.data) : undefined)'],
   ['#411 guest Suspended ignored', "if (type === 'UserUnavailable' && /^suspended$/i", "if (false && /^suspended$/i"],
-  ['#411 refused beats suspended', "  if (authFailed) state = 'refused';\n  if (suspended) state = 'suspended';", "  if (suspended) state = 'suspended';\n  if (authFailed) state = 'refused';"],
+  ['#411 refused beats suspended', "  if (authFailed || locked || deadKeyCode !== null) state = 'refused';\n  if (suspended) state = 'suspended';", "  if (suspended) state = 'suspended';\n  if (authFailed || locked || deadKeyCode !== null) state = 'refused';"],
   ['#411 ok despite a search refusal', " && !searchRefusedStatus) state = 'ok';", ") state = 'ok';"],
   ['#411 ok despite a closed gate', "&& !gateClosed && ", '&& '],
-  ['#411 ok without the guest saying User', "if (acct.guest === 'User' && !gateClosed", "if (acct.guest !== 'Suspended' && !gateClosed"],
+  ['#411 ok without the guest saying User', "if (acct.guest === 'User' && !acct.own_error", "if (acct.guest !== 'Suspended' && !acct.own_error"],
   ['#411 suspended sets auth_failed', '    out.account_state = verdict.state;\n', "    out.account_state = verdict.state;\n    if (verdict.state === 'suspended') out.auth_failed = true;\n"],
   ['#411 no timeout on the account check', 'Promise.race([Promise.resolve().then(op), limit])', 'Promise.resolve().then(op)'],
+  // tcs-workflows#411 follow-up: X's error codes (X_CODES_V1) and the cached handle
+  ['#411 code 64 ignored', "|| !!gate.suspendedMessage || code64;", '|| !!gate.suspendedMessage;'],
+  ['#411 locked (326) not refused', "if (authFailed || locked || deadKeyCode !== null) state = 'refused';", "if (authFailed || deadKeyCode !== null) state = 'refused';"],
+  ['#411 dead-key codes not refused', "if (authFailed || locked || deadKeyCode !== null) state = 'refused';", "if (authFailed || locked) state = 'refused';"],
+  ['#411 own-lookup codes not kept', '    if (xCodes) xCodes.record(e);\n', ''],
+  ['#411 search codes not kept', '      if (ctx.xCodes) ctx.xCodes.record(e);\n      // SEARCH_REFUSED_V1', '      // SEARCH_REFUSED_V1'],
+  ['#411 fromTimeline codes not kept', '    if (ctx && ctx.xCodes) ctx.xCodes.record(e);\n', ''],
+  ['#411 timeline-check codes not kept', '      if (ctx.xCodes) ctx.xCodes.record(e);\n      // The check is extra', '      // The check is extra'],
+  ['#411 refused-search timeline loses the codes', '{ searchError: ctx.searchError || searchError, xCodes: ctx.xCodes }', '{ searchError: ctx.searchError || searchError }'],
+  ['#411 cached handle ignored', '  if (!acct.handle && cached) {', '  if (false) {'],
+  ['#411 handle written every run', ' && acct.handle !== cached) {', ') {'],
+  ['#411 ok despite an own-lookup failure', "=== 'User' && !acct.own_error", "=== 'User'"],
 ];
 const dir = fs.mkdtempSync(path.join(process.cwd(), 'mut-'));
 for (const f of ['x_scraper.test.mjs', 'package.json']) fs.copyFileSync(f, path.join(dir, f));

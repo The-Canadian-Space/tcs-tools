@@ -292,6 +292,8 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       // SEARCH_GATE_V1 (tcs-workflows#411): when X sends the gate error with
       // no data at all, rettiwt throws it instead of passing it on.
       if (ctx.gate) ctx.gate.recordError(e);
+      // X_CODES_V1 (tcs-workflows#411): keep X's error codes (64 = suspended).
+      if (ctx.xCodes) ctx.xCodes.record(e);
       // SEARCH_REFUSED_V1 (tcs-workflows#411, 2026-12-24). Auth errors used to
       // stay errors ("the timeline needs the same session"). But on some days
       // search answered our suspended burner with 403 while its timelines
@@ -300,7 +302,7 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       // the feed is OK and keeps search_refused; if it is refused as well, the
       // feed errors as before (search error first) and auth_failed stays true.
       if (page === 1 && collected.length === 0 && isAuthError(e.message)) {
-        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError: ctx.searchError || searchError });
+        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError: ctx.searchError || searchError, xCodes: ctx.xCodes });
         if (fb.error) return fb;
         ctx.searchDown = true;
         ctx.searchError = ctx.searchError || searchError;
@@ -363,6 +365,8 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       }
       return { tweets: [], error: null, via: 'search', timeline_checked: true };
     } catch (e) {
+      // X_CODES_V1 (tcs-workflows#411): keep X's error codes.
+      if (ctx.xCodes) ctx.xCodes.record(e);
       // The check is extra: search's answer stands, the reason is kept.
       return {
         tweets: [],
@@ -389,6 +393,8 @@ async function fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx) {
       covered_since: fb.coveredSince,
     };
   } catch (e) {
+    // X_CODES_V1 (tcs-workflows#411): keep X's error codes.
+    if (ctx && ctx.xCodes) ctx.xCodes.record(e);
     // Keeps the search error first, so "Search failed" readers still match
     // and a 401/403 here still trips auth_failed below.
     return {
@@ -415,6 +421,70 @@ const SUSPENDED_GATE = 'LatestTabSrpDenySuspendedUsers';
 const GATE_MAX_MESSAGES = 10;
 // Each account-check call gets this long: the check must not hold up the feeds.
 const ACCOUNT_CHECK_TIMEOUT_MS = 20000;
+
+// X_CODES_V1 (tcs-workflows#411, 2026-12-24). The staged run at 14:21Z showed
+// X refusing EVERY session call of the suspended burner (its own details too)
+// with HTTP 403 and code 64, "Your account is suspended and is not permitted
+// to access this feature". At 13:54Z the same session still read: X flips the
+// account between read-only and fully refused. So X's error codes are kept
+// from every session error the run sees (the own-account lookup, search, and
+// the timeline reads) and classified in accountVerdict:
+//   64            suspended (X says so directly)
+//   326           locked: refused (Chris unlocks it in the browser, or a new account)
+//   32, 89, 215   bad or expired authentication: refused (the key is dead)
+const X_CODE_SUSPENDED = 64;
+const X_CODE_SUSPENDED_TEXT = 'Your account is suspended and is not permitted to access this feature';
+const X_CODE_LOCKED = 326;
+const X_CODES_DEAD_KEY = [32, 89, 215];
+
+// A run-level collector of X's error codes. Reads only e.details[].code (from
+// rettiwt's TwitterError), never the headers or config. Never throws.
+function createXCodes() {
+  const seen = new Set();
+  return {
+    record(e) {
+      try {
+        if (!e || !Array.isArray(e.details)) return;
+        for (const d of e.details) {
+          const code = Number(d && d.code);
+          if (Number.isInteger(code) && code > 0) seen.add(code);
+        }
+      } catch { /* the check is extra */ }
+    },
+    list() {
+      return [...seen].sort((a, b) => a - b);
+    },
+  };
+}
+
+// ACCOUNT_CHECK_V1, the handle when X refuses even the own-account lookup
+// (14:21Z): the last handle that lookup gave, kept in .burner-handle next to
+// .rettiwt-auth. Not a secret (the handle is in the public docs). A read or
+// write error never fails the run.
+const HANDLE_PATH = join(dirname(AUTH_PATH), '.burner-handle');
+
+// A real X handle (up to 15 letters, digits or _), else null.
+function cleanHandle(h) {
+  const s = String(h ?? '').trim().replace(/^@/, '');
+  return /^\w{1,15}$/.test(s) ? s : null;
+}
+
+function fileHandleStore(path) {
+  return {
+    read() {
+      try {
+        return existsSync(path) ? readFileSync(path, 'utf-8').trim() : null;
+      } catch {
+        return null;
+      }
+    },
+    write(handle) {
+      try {
+        writeFileSync(path, `${handle}\n`, 'utf-8');
+      } catch { /* never fails the run */ }
+    },
+  };
+}
 
 // SEARCH_GATE_V1 (tcs-workflows#411, 2026-12-24). As the suspended burner,
 // search answers HTTP 200 with a partial `data` and
@@ -506,27 +576,51 @@ function readGuestAnswer(body) {
 // ACCOUNT_CHECK_V1 (tcs-workflows#411, 2026-12-24). Once per run, before the
 // feeds: the burner's handle from its own session, then the same handle
 // looked up as a guest (no apiKey), which is how X shows the account to
-// everyone. Suspended accounts still read their own details and timelines, so
-// only the guest view says "Suspended". `user.details(handle)` gives
+// everyone. On its read-only days a suspended account still reads its own
+// details and timelines, so the guest view is what says "Suspended" (on its
+// fully refused days X says code 64: see X_CODES_V1). `user.details(handle)` gives
 // undefined for both suspended and missing accounts, so this uses the raw
 // request and reads only its `.data` (headers and config carry cookies).
 // guestSource: a guest client, or a function that makes one (main passes
 // `() => new Rettiwt()`); none = no check. Never throws.
-async function checkAccount(rettiwt, guestSource, timeoutMs = ACCOUNT_CHECK_TIMEOUT_MS) {
-  const acct = { handle: null, guest: 'skipped', guest_error: null, guest_message: null, own_error: null, why: null };
+// options: timeoutMs per call; xCodes, the run's X_CODES_V1 collector (the own
+// lookup's codes go in it; the guest's don't, it isn't our session);
+// handleStore, { read(), write(handle) } for the last known handle (main
+// passes fileHandleStore(HANDLE_PATH); none = no cache, as in the tests).
+async function checkAccount(rettiwt, guestSource, { timeoutMs = ACCOUNT_CHECK_TIMEOUT_MS, xCodes = null, handleStore = null } = {}) {
+  const acct = { handle: null, handle_cached: false, guest: 'skipped', guest_error: null, guest_message: null, own_error: null, why: null };
   if (!guestSource) {
     acct.why = 'no guest client';
     return acct;
   }
+  let cached = null;
+  if (handleStore) {
+    try {
+      cached = cleanHandle(await handleStore.read());
+    } catch { /* no cache, then */ }
+  }
   try {
     const me = await withTimeout(() => rettiwt.user.details(), timeoutMs, 'its own account lookup');
-    acct.handle = me && me.userName ? String(me.userName) : null;
+    acct.handle = cleanHandle(me && me.userName);
     if (!acct.handle) acct.own_error = 'no handle in the answer';
   } catch (e) {
+    if (xCodes) xCodes.record(e);
     acct.own_error = describeError(e);
   }
+  const whys = [];
+  if (acct.own_error) whys.push(`its own account lookup failed: ${acct.own_error}`);
+  // Written only when it changed, so most runs don't write at all.
+  if (acct.handle && handleStore && acct.handle !== cached) {
+    try {
+      await handleStore.write(acct.handle);
+    } catch { /* never fails the run */ }
+  }
+  if (!acct.handle && cached) {
+    acct.handle = cached;
+    acct.handle_cached = true;
+  }
   if (!acct.handle) {
-    acct.why = `its own account lookup failed: ${acct.own_error}`;
+    acct.why = whys.join('; ');
     return acct;
   }
   try {
@@ -542,35 +636,55 @@ async function checkAccount(rettiwt, guestSource, timeoutMs = ACCOUNT_CHECK_TIME
     acct.guest = 'error';
     acct.guest_error = describeError(e);
   }
-  if (acct.guest === 'not_found') acct.why = `@${acct.handle} was not found as guest`;
-  if (acct.guest === 'error') acct.why = `the guest lookup failed: ${acct.guest_error}`;
+  if (acct.guest === 'not_found') whys.push(`@${acct.handle} was not found as guest`);
+  if (acct.guest === 'error') whys.push(`the guest lookup failed: ${acct.guest_error}`);
+  acct.why = whys.join('; ') || null;
   return acct;
 }
 
 // The run's account_state, account_reason and account_check. Precedence:
 // suspended beats refused, refused beats unknown, and ok only when the guest
-// check says User, no search gate closed and nothing was refused.
-//   refused = auth_failed (401/403 on search and the timeline).
+// check says User, the own lookup worked, no search gate closed and nothing
+// was refused.
+//   suspended = the guest says Suspended, search's gate, or X code 64.
+//   refused = auth_failed (401/403 on search and the timeline), or X code 326
+//     (locked) or 32/89/215 (the key is dead).
 //   searchRefusedStatus = a 401/403 from search when the timeline still read.
 //   timelineTweets = tweets this run still read from timelines (null: say nothing).
-function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, timelineTweets = null }) {
-  const suspended = acct.guest === 'Suspended' || !!gate.suspendedMessage;
+//   xCodes = the X error codes the run's session saw (X_CODES_V1).
+function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, timelineTweets = null, xCodes = [] }) {
+  const codes = [...new Set(xCodes)].sort((a, b) => a - b);
+  const code64 = codes.includes(X_CODE_SUSPENDED);
+  const locked = codes.includes(X_CODE_LOCKED);
+  const deadKeyCode = X_CODES_DEAD_KEY.find((c) => codes.includes(c)) ?? null;
+  const suspended = acct.guest === 'Suspended' || !!gate.suspendedMessage || code64;
   const gateClosed = !!(gate.suspendedMessage || gate.closedMessage);
   let state = 'unknown';
-  if (acct.guest === 'User' && !gateClosed && !searchRefusedStatus) state = 'ok';
-  if (authFailed) state = 'refused';
+  if (acct.guest === 'User' && !acct.own_error && !gateClosed && !searchRefusedStatus) state = 'ok';
+  if (authFailed || locked || deadKeyCode !== null) state = 'refused';
   if (suspended) state = 'suspended';
 
   let reason = null;
   if (state === 'suspended') {
     const who = acct.handle ? `X burner @${acct.handle}` : 'X burner';
-    const evidence = acct.guest === 'Suspended'
-      ? `X says "${acct.guest_message || 'Suspended'}"`
-      : `X search turns it away as a suspended account: ${SUSPENDED_GATE}`;
-    reason = `${who} is suspended (${evidence}). A new key won't help: make a new burner account. ${BURNER_DOCS}`;
+    if (code64) {
+      reason = `${who} is suspended: X says "${X_CODE_SUSPENDED_TEXT}" (code ${X_CODE_SUSPENDED}).`;
+    } else {
+      const evidence = acct.guest === 'Suspended'
+        ? `X says "${acct.guest_message || 'Suspended'}"`
+        : `X search turns it away as a suspended account: ${SUSPENDED_GATE}`;
+      reason = `${who} is suspended (${evidence}).`;
+    }
+    reason += ` A new key won't help: make a new burner account. ${BURNER_DOCS}`;
     if (timelineTweets !== null) {
       reason += ` This run still got ${timelineTweets} tweet${timelineTweets === 1 ? '' : 's'} from timelines.`;
     }
+  } else if (state === 'refused' && locked) {
+    reason = `X refused the burner's session: the account is locked (X code ${X_CODE_LOCKED}). ` +
+      `Chris unlocks it in the browser, or makes a new account: ${BURNER_DOCS}`;
+  } else if (state === 'refused' && deadKeyCode !== null) {
+    reason = `X refused the burner's session: the key is dead (X code ${deadKeyCode}, bad or expired authentication). ` +
+      `Run rettiwt_probe.js, then a new key or a new account: ${BURNER_DOCS}`;
   } else if (state === 'refused') {
     reason = "X refused the burner's session (401/403) on search and the timeline: the key is dead or the account is locked. " +
       `Run rettiwt_probe.js, then a new key or a new account: ${BURNER_DOCS}`;
@@ -583,8 +697,10 @@ function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, ti
   }
 
   const check = { guest: acct.guest };
+  if (acct.handle_cached) check.handle_cached = true;
   if (acct.guest_error) check.guest_error = acct.guest_error;
   if (acct.own_error) check.own_error = acct.own_error;
+  if (codes.length > 0) check.x_codes = codes;
   if (gate.suspendedMessage || gate.closedMessage) check.search_gate = gate.suspendedMessage || gate.closedMessage;
   if (gate.messages.length > 0) check.x_errors = [...gate.messages];
   return { state, reason, handle: acct.handle, check };
@@ -735,7 +851,7 @@ async function main() {
 
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): the guest client is made inside the
   // check, so a failure there only makes the account state unknown.
-  const out = await runFeeds(rettiwt, cfg, { gate, guest: () => new Rettiwt() });
+  const out = await runFeeds(rettiwt, cfg, { gate, guest: () => new Rettiwt(), handleStore: fileHandleStore(HANDLE_PATH) });
   const results = out.feeds;
   const fileMode = !!cfg.run_id;
   const authFailed = out.auth_failed;
@@ -791,20 +907,29 @@ async function main() {
 //          built with (none = a fresh one that only sees thrown gate errors);
 //   guest: a guest client, or a function that makes one, for ACCOUNT_CHECK_V1
 //          (none = the account check is skipped, as in the older tests);
-//   accountCheckTimeoutMs: per account-check call.
+//   accountCheckTimeoutMs: per account-check call;
+//   handleStore: { read(), write(handle) } for the last known handle (main
+//          passes the .burner-handle file; none = no cache, nothing written);
+//   xCodes: a createXCodes() collector (none = a fresh one).
 async function runFeeds(rettiwt, cfg, opts = {}) {
   const startDate = new Date(Date.now() - cfg.since_days * 24 * 60 * 60 * 1000);
   const fileMode = !!cfg.run_id;
   const gate = opts.gate || createSearchGate();
-  const ctx = { searchDown: false, searchError: null, gate };
+  // X_CODES_V1 (tcs-workflows#411): every session error's X codes, run-wide.
+  const xCodes = opts.xCodes || createXCodes();
+  const ctx = { searchDown: false, searchError: null, gate, xCodes };
 
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): once, before the feeds. It never
   // throws and never stops them being read.
   let acct;
   try {
-    acct = await checkAccount(rettiwt, opts.guest, opts.accountCheckTimeoutMs);
+    acct = await checkAccount(rettiwt, opts.guest, {
+      timeoutMs: opts.accountCheckTimeoutMs,
+      xCodes,
+      handleStore: opts.handleStore || null,
+    });
   } catch (e) {
-    acct = { handle: null, guest: 'error', guest_error: describeError(e), guest_message: null, own_error: null, why: `the account check failed: ${describeError(e)}` };
+    acct = { handle: null, handle_cached: false, guest: 'error', guest_error: describeError(e), guest_message: null, own_error: null, why: `the account check failed: ${describeError(e)}` };
   }
 
   const results = [];
@@ -923,6 +1048,7 @@ async function runFeeds(rettiwt, cfg, opts = {}) {
       gate,
       authFailed,
       searchRefusedStatus: refusedFeed ? (refusedFeed.search_refused_status || '401/403') : null,
+      xCodes: xCodes.list(),
       timelineTweets: results
         .filter(r => r.via === 'timeline' && !r.error)
         .reduce((s, r) => s + (r.tweet_count || 0), 0),
@@ -950,6 +1076,9 @@ export {
   checkAccount,
   readGuestAnswer,
   accountVerdict,
+  createXCodes,
+  fileHandleStore,
+  HANDLE_PATH,
   PAGE_SIZE,
   TIMELINE_MAX_PAGES,
   BURNER_DOCS,

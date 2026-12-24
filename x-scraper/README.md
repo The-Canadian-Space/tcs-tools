@@ -13,7 +13,8 @@ workflows. Replaces the old paid `twitterapi.io` integration.
 ├── package.json           # dependencies (rettiwt-api only)
 ├── package-lock.json
 ├── node_modules/
-└── .rettiwt-auth          # chmod 600, holds the Rettiwt apiKey
+├── .rettiwt-auth          # chmod 600, holds the Rettiwt apiKey
+└── .burner-handle         # the burner's last known handle (not a secret; see the account check)
 ```
 
 Sync this repo copy after any prod edit.
@@ -96,8 +97,11 @@ account: suspended
 - **`account: suspended`:** X has suspended the burner. A new key won't help:
   make a new burner account
   ([burner accounts](https://docs.thecanadian.space/infrastructure/burner-accounts/)).
-- **`account: refused`:** search and the timeline both answer 401/403. The key
-  is dead or the account is locked: try a new key, then a new account.
+- **`account: refused`:** search and the timeline both answer 401/403, or X
+  sends code 326 (locked: unlock it in the browser) or 32/89/215 (the key is
+  dead). Otherwise try a new key, then a new account. Code 64 on any call
+  means `account: suspended`. The probe reads `.burner-handle` but never
+  writes it.
 - **Everything fails, the own-account call too:** the session is dead.
 - **Only search fails:** X search is down. The scraper falls back to timelines.
   A `from:NASA` search with 0 tweets in 3 days counts as a failure (NASA posts
@@ -173,8 +177,8 @@ every run now says what state the account is in.
 
 1. The burner's handle, from its own session (`user.details()`).
 2. That handle looked up as a guest, with no apiKey, which is how everyone
-   else sees the account. Suspended accounts still read their own details,
-   so only the guest view says so. X answers
+   else sees the account. On its read-only days a suspended account still
+   reads its own details, so the guest view is what says so. X answers
    `__typename: "UserUnavailable", reason: "Suspended"` for a suspended
    account, `"User"` for a healthy one, and an empty `data` for a handle that
    doesn't exist.
@@ -182,6 +186,28 @@ every run now says what state the account is in.
 The check never stops the feeds and never fails the run. Each call gets 20
 seconds. It reads only the answer's body: the headers and request config
 carry the session's cookies.
+
+**The last known handle (`.burner-handle`).** X flips a suspended account
+between read-only and fully refused: at 13:54Z on 2026-12-24 the burner's
+session still read, and at 14:21Z every call failed, its own details too. So
+each successful own lookup writes the handle to `.burner-handle`, next to
+`.rettiwt-auth`, but only when it changed. When the own lookup fails, the
+guest check uses that handle (`account_check.handle_cached: true`). Without
+one, the guest check is skipped. A read or write error never fails the run.
+The handle isn't a secret: it is in the public docs.
+
+**X's error codes** (`X_CODES_V1`). Every error the burner's session gets (its
+own lookup, search, the timeline reads) can carry X's error codes. The run
+keeps them all in `account_check.x_codes`:
+
+| Code | X says | Means |
+|---|---|---|
+| 64 | "Your account is suspended and is not permitted to access this feature" | `suspended` (X says so directly) |
+| 326 | the account is temporarily locked | `refused`: locked. Chris unlocks it in the browser, or a new account |
+| 32, 89, 215 | bad or expired authentication | `refused`: the key is dead |
+
+Any other code (88 is a rate limit, for example) only shows in `x_codes`.
+The guest lookup's codes don't count: they aren't the burner's session.
 
 **During the feeds** (`SEARCH_GATE_V1`): as a suspended account, search
 answers HTTP 200 with an error next to a partial answer:
@@ -195,10 +221,10 @@ tell.
 
 | State | When | What to do |
 |---|---|---|
-| `suspended` | the guest lookup says Suspended, or search's gate says so | make a new burner account; a new key won't help |
-| `refused` | `auth_failed`: 401/403 on search and on the timeline | run `rettiwt_probe.js`, then a new key or a new account |
+| `suspended` | the guest lookup says Suspended, search's gate says so, or X code 64 | make a new burner account; a new key won't help |
+| `refused` | `auth_failed` (401/403 on search and on the timeline), or X code 326 (locked) or 32/89/215 (dead key) | locked: unlock it in the browser or a new account; otherwise run `rettiwt_probe.js`, then a new key or a new account |
 | `unknown` | the check couldn't tell (a lookup failed, the handle wasn't found as guest, another gate, or search refused while the timelines read) | read `account_reason` |
-| `ok` | the guest lookup says User, no search gate, nothing refused | nothing |
+| `ok` | the guest lookup says User, the own lookup worked, no search gate, nothing refused | nothing |
 
 `auth_failed` keeps its meaning. A suspended account whose timelines still
 read does not set it, because the blogs drop every tweet when it is true.
@@ -210,7 +236,9 @@ read does not set it, because the blogs drop every tweet when it is true.
 | `account_state` | the run | `ok`, `suspended`, `refused` or `unknown` (above) |
 | `account_handle` | the run | the burner's handle, or `null` when its own lookup failed |
 | `account_reason` | the run | one plain sentence on what is wrong and what to do; `null` when `ok`. For `suspended` it also says how many tweets the run still got from timelines |
-| `account_check.guest` | the run | `User`, `Suspended`, `not_found`, `error`, or `skipped` (the own-handle lookup failed, so the guest wasn't asked) |
+| `account_check.guest` | the run | `User`, `Suspended`, `not_found`, `error`, or `skipped` (the own-handle lookup failed and no handle was cached, so the guest wasn't asked) |
+| `account_check.handle_cached` | the run, when used | the own lookup failed, so the guest check used `.burner-handle` |
+| `account_check.x_codes` | the run, when any | X's error codes the burner's session got, unique and sorted (table above) |
 | `account_check.guest_error` | the run, when the guest lookup failed | the error, with its HTTP status and X's error codes |
 | `account_check.own_error` | the run, when the own-handle lookup failed | the error, the same way |
 | `account_check.search_gate` | the run, when search's gate closed | X's message (up to 200 characters) |
@@ -229,8 +257,8 @@ it, because `x_scraper.js` imports it.
 `mutants296.cjs` breaks one rule at a time and checks that the tests catch it.
 
 ```
-node --test x_scraper.test.mjs      # 39 tests
-node mutants296.cjs                 # 36 mutants (one, "cap is max_per_feed", is skipped since #318)
+node --test x_scraper.test.mjs      # 47 tests
+node mutants296.cjs                 # 47 mutants (one, "cap is max_per_feed", is skipped since #318)
 ```
 
 On the VPS, run them in a scratch copy that links `node_modules` to

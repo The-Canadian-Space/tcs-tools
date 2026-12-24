@@ -4,6 +4,9 @@
 //   node --test x_scraper.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   compileAnyWords,
   runFeeds,
@@ -11,6 +14,8 @@ import {
   createSearchGate,
   readGuestAnswer,
   accountVerdict,
+  createXCodes,
+  fileHandleStore,
   PAGE_SIZE,
   TIMELINE_MAX_PAGES,
   BURNER_DOCS,
@@ -32,7 +37,8 @@ const tw = (hours, extra = {}) => ({
 
 // A fake rettiwt: search() is a function or an Error to throw; pages = the timeline pages, page i has cursor `c<i+1>`.
 // me (#411) = what user.details() with no handle gives: an object, an Error to throw, or a function to call.
-function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Other2' } }, pages = {}, repliesError, me } = {}) {
+// detailsError (#411) = an Error every user.details(<handle>) throws.
+function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Other2' } }, pages = {}, repliesError, me, detailsError } = {}) {
   const calls = { search: 0, details: 0, replies: 0, cursors: [] };
   return {
     calls,
@@ -50,6 +56,7 @@ function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Oth
           if (me instanceof Error) throw me;
           return typeof me === 'function' ? me() : me;
         }
+        if (name !== undefined && detailsError) throw detailsError;
         return users[name] || null;
       },
       replies: async (id, count, cursor) => {
@@ -670,4 +677,152 @@ test('the gate middleware reads only response.data, never throws, keeps 200 char
   assert.equal(new Set(g.messages).size, 10, 'no repeats');
   assert.doesNotThrow(() => g.recordError(undefined));
   assert.doesNotThrow(() => g.recordError({ get message() { throw new Error('boom'); } }));
+});
+
+// ── tcs-workflows#411 follow-up: X's error codes (X_CODES_V1) and the last known handle (.burner-handle) ──
+const CODE64_TEXT = 'Your account is suspended and is not permitted to access this feature.';
+// rettiwt's TwitterError: HTTP status, plus X's codes in details (its toJSON puts the message in `name` too).
+const xErr = (status, code, text = `X error ${code}`) => Object.assign(new Error(`Request failed with status code ${status}`), {
+  name: 'TWITTER_ERROR',
+  status,
+  details: [{ code, message: text, name: text, type: undefined }],
+  config: { headers: { cookie: SECRET } },
+});
+const storeOf = (cached, writes = []) => ({ read: () => cached, write: (h) => { writes.push(h); } });
+const reason64 = (who) => `${who} is suspended: X says "Your account is suspended and is not permitted to access this feature" (code 64).`;
+
+test('the 14:21Z shape: every session call 403 with code 64, the guest says Suspended via the cached handle: suspended (#411)', async () => {
+  const e64 = xErr(403, 64, CODE64_TEXT);
+  const writes = [];
+  const guest = fakeGuest(SUSPENDED_BODY);
+  const rt = fake({ me: e64, search: e64, detailsError: e64, repliesError: e64 });
+  const out = await runFeeds(rt, cfgOf([feedOf(), { username: 'Two', display_name: 'Two', key: 'two' }]), { guest, handleStore: storeOf('RedRocketDad', writes) });
+  assert.deepEqual(guest.calls, [{ resource: 'USER_DETAILS_BY_USERNAME', args: { id: 'RedRocketDad' } }]);
+  assert.deepEqual(writes, [], 'nothing new to write');
+  assert.equal(out.account_state, 'suspended');
+  assert.equal(out.account_handle, 'RedRocketDad');
+  assert.deepEqual(out.account_check, {
+    guest: 'Suspended',
+    handle_cached: true,
+    own_error: 'Request failed with status code 403; X code 64',
+    x_codes: [64],
+  });
+  assert.equal(out.account_reason,
+    `${reason64('X burner @RedRocketDad')} A new key won't help: make a new burner account. ${BURNER_DOCS} This run still got 0 tweets from timelines.`);
+  assert.equal(out.auth_failed, true, 'no feed read: auth_failed keeps its meaning');
+  assert.equal(out.error_count, 2);
+  for (const f of out.feeds) assert.match(f.error, /403/);
+  noSecrets(out);
+});
+
+test('the 14:21Z shape with no cached handle: suspended from code 64 alone (#411)', async () => {
+  const e64 = xErr(403, 64, CODE64_TEXT);
+  const guest = fakeGuest(SUSPENDED_BODY);
+  const out = await runFeeds(fake({ me: e64, search: e64, detailsError: e64, repliesError: e64 }), cfgOf([feedOf()]), { guest, handleStore: storeOf(null) });
+  assert.equal(guest.calls.length, 0, 'no handle, so no guest check');
+  assert.equal(out.account_state, 'suspended');
+  assert.equal(out.account_handle, null);
+  assert.deepEqual(out.account_check, { guest: 'skipped', own_error: 'Request failed with status code 403; X code 64', x_codes: [64] });
+  assert.match(out.account_reason, new RegExp(`^${reason64('X burner').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} A new key won't help`));
+});
+
+test('code 64 counts wherever the session sees it: own lookup, search, either timeline path (#411)', async () => {
+  const e64 = () => xErr(403, 64, CODE64_TEXT);
+  const tl = { 100: [[tw(1)]] };
+  const runs = {
+    'own lookup only': fake({ me: e64(), search: okSearch }),
+    'search only (the timeline reads)': fake({ me: ME, search: e64(), pages: tl }),
+    'the timeline after a refused search': fake({ me: ME, search: err403(), detailsError: e64() }),
+    'the timeline after a failed search': fake({ me: ME, search: SEARCH_DOWN, repliesError: e64() }),
+    'the timeline check after an empty search': fake({ me: ME, search: async () => ({ list: [], next: '' }), repliesError: e64() }),
+  };
+  for (const [name, rt] of Object.entries(runs)) {
+    const out = await runFeeds(rt, cfgOf([feedOf()]), { guest: fakeGuest(NOT_FOUND_BODY) });
+    assert.equal(out.account_state, 'suspended', name);
+    assert.deepEqual(out.account_check.x_codes, [64], name);
+  }
+});
+
+test('code 326: refused, the account is locked, even when the timelines read (#411)', async () => {
+  const e326 = () => xErr(403, 326, 'To protect our users from spam and other malicious activity, this account is temporarily locked.');
+  const out = await runFeeds(fake({ me: ME, search: e326(), repliesError: e326() }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
+  assert.equal(out.account_state, 'refused');
+  assert.equal(out.auth_failed, true);
+  assert.deepEqual(out.account_check, { guest: 'User', x_codes: [326] });
+  assert.equal(out.account_reason,
+    `X refused the burner's session: the account is locked (X code 326). Chris unlocks it in the browser, or makes a new account: ${BURNER_DOCS}`);
+  const out2 = await runFeeds(fake({ me: ME, search: e326(), pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
+  assert.equal(out2.auth_failed, false, 'the timeline read');
+  assert.equal(out2.account_state, 'refused');
+  assert.match(out2.account_reason, /locked \(X code 326\)/);
+});
+
+test('code 32 (and 89, 215): refused, the key is dead (#411)', async () => {
+  const e32 = () => xErr(401, 32, 'Could not authenticate you.');
+  const out = await runFeeds(fake({ me: e32(), search: e32(), detailsError: e32(), repliesError: e32() }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
+  assert.equal(out.account_state, 'refused');
+  assert.deepEqual(out.account_check.x_codes, [32]);
+  assert.equal(out.account_reason,
+    `X refused the burner's session: the key is dead (X code 32, bad or expired authentication). Run rettiwt_probe.js, then a new key or a new account: ${BURNER_DOCS}`);
+  for (const code of [89, 215]) {
+    const o = await runFeeds(fake({ me: ME, search: xErr(401, code), pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
+    assert.equal(o.account_state, 'refused', String(code));
+    assert.match(o.account_reason, new RegExp(`the key is dead \\(X code ${code},`));
+  }
+});
+
+test('X codes: 64 beats the refused codes; other codes and the guest\'s own codes change nothing (#411)', () => {
+  const acct = (guest, extra = {}) => ({ handle: 'Burner', handle_cached: false, guest, guest_error: null, guest_message: null, own_error: null, why: null, ...extra });
+  const g = createSearchGate();
+  const v = (a, xCodes, authFailed = false) => accountVerdict({ acct: a, gate: g, authFailed, xCodes });
+  assert.equal(v(acct('User'), [326, 64, 32]).state, 'suspended');
+  assert.deepEqual(v(acct('User'), [326, 64, 32, 64]).check.x_codes, [32, 64, 326], 'unique, sorted');
+  assert.equal(v(acct('User'), [326]).state, 'refused');
+  assert.equal(v(acct('User'), [215]).state, 'refused');
+  assert.equal(v(acct('User'), [88]).state, 'ok', 'a rate limit is not a refusal');
+  assert.ok(!('x_codes' in v(acct('User'), []).check));
+  assert.equal(v(acct('User', { own_error: 'Request failed with status code 403', why: 'its own account lookup failed: x' }), []).state, 'unknown', 'ok needs the own lookup');
+  const c = createXCodes();
+  for (const junk of [undefined, null, {}, { details: 'x' }, { details: [null, {}, { code: 'abc' }, { code: -1 }] }]) assert.doesNotThrow(() => c.record(junk));
+  c.record({ details: [{ code: 64 }, { code: '326' }] });
+  assert.deepEqual(c.list(), [64, 326]);
+});
+
+test('the handle cache: written only when it changed, never fails the run, junk ignored (#411)', async () => {
+  const writes = [];
+  await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('Burner', writes) });
+  assert.deepEqual(writes, [], 'the same handle is not written again');
+  await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('OldBurner', writes) });
+  assert.deepEqual(writes, ['Burner']);
+  const broken = { read: () => { throw new Error('EACCES'); }, write: () => { throw new Error('EROFS'); } };
+  const out = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: broken });
+  assert.equal(out.account_state, 'ok');
+  assert.equal(out.feeds[0].tweet_count, 1);
+  const guest = fakeGuest(USER_BODY);
+  const out2 = await runFeeds(fake({ me: new Error('boom'), search: okSearch }), cfgOf([feedOf()]), { guest, handleStore: storeOf('not a handle!') });
+  assert.equal(guest.calls.length, 0, 'a junk cache is not used');
+  assert.equal(out2.account_check.guest, 'skipped');
+  const out3 = await runFeeds(fake({ me: new Error('boom'), search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('@Burner\n') });
+  assert.equal(out3.account_handle, 'Burner');
+  assert.equal(out3.account_state, 'unknown', 'guest User, but the own lookup failed');
+  assert.match(out3.account_reason, /its own account lookup failed: boom/);
+});
+
+test('fileHandleStore: reads, writes, and never throws (a temp folder, not the real .burner-handle) (#411)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'x411-'));
+  try {
+    const file = join(dir, '.burner-handle');
+    const store = fileHandleStore(file);
+    assert.equal(store.read(), null);
+    store.write('RedRocketDad');
+    assert.equal(readFileSync(file, 'utf-8'), 'RedRocketDad\n');
+    assert.equal(store.read(), 'RedRocketDad');
+    const bad = fileHandleStore(join(dir, 'no-such-folder', '.burner-handle'));
+    assert.doesNotThrow(() => bad.write('x'));
+    assert.equal(bad.read(), null);
+    assert.equal(fileHandleStore(dir).read(), null, 'a folder is not a handle');
+    assert.ok(!existsSync(join(dir, 'no-such-folder')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
