@@ -268,7 +268,9 @@ async function timelineFallback(rettiwt, feed, startDate, cap) {
 
 // ctx is shared across one run's feeds: { searchDown, searchError }.
 async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
-  if (ctx.searchDown) return fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx);
+  // tcs-workflows#411 review: after X refused search (401/403) in this run, later feeds skip it too, even when that
+  // feed's timeline failed: asking again only gets the same refusal, and search volume is what X watches.
+  if (ctx.searchDown || ctx.searchRefused) return fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx);
 
   const filter = new TweetFilter({
     fromUsers: [feed.username],
@@ -298,17 +300,21 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       // dead: the wrong fix. Now the timeline is tried here too. If it reads,
       // the feed is OK and keeps search_refused.
       if (page === 1 && collected.length === 0 && isAuthError(e.message)) {
-        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError, xCodes: ctx.xCodes });
-        // The timeline failed too, for any reason (refused, or the account
-        // missing, or 5xx after retries): this feed errors as it did before
-        // #411, search's 401/403 first, so auth_failed stays true. Nothing was
-        // read and search refused us.
-        if (fb.error) return fb;
-        // Later feeds skip search. searchRefused, not the 401/403 text, goes
-        // to them: their own timeline failures must not read as auth failures.
-        ctx.searchDown = true;
-        ctx.searchRefused = authStatus(e) || '401/403';
+        // The refusal is kept in ctx (searchRefused, and search_error keeps the
+        // full text), never in a feed's error text: the run's auth_failed reads
+        // the feeds' errors for 401/403, and a search refusal alone must not
+        // drop every tweet of the run (tcs-workflows#411 review: with feeds
+        // [Gone, Acct] it did, so the result hung on the feed order).
+        ctx.searchRefused = ctx.searchRefused || authStatus(e) || '401/403';
         ctx.searchError = ctx.searchError || searchError;
+        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError: `Search failed on page ${page}: X refused it`, xCodes: ctx.xCodes });
+        // The timeline failed too. Its own error decides: refused as well
+        // (401/403) means its text says so and auth_failed goes true; any other
+        // failure (the account missing, 5xx after retries) is this feed's
+        // error only, as for any feed.
+        if (fb.error) return fb;
+        // Later feeds skip search, and say so without the 401/403.
+        ctx.searchDown = true;
         return { ...fb, search_refused: true, search_refused_status: authStatus(e) };
       }
       if (page === 1 && collected.length === 0) {
@@ -711,10 +717,11 @@ async function checkAccount(rettiwt, guestSource, { timeoutMs = ACCOUNT_CHECK_TI
 //   suspended = the guest says Suspended, search's gate, or X code 64.
 //   refused = auth_failed (401/403 on search and the timeline), or X code 326
 //     (locked) or 32/89/215 (the key is dead).
-//   searchRefusedStatus = a 401/403 from search when the timeline still read.
+//   searchRefusedStatus = a 401/403 from search in this run;
+//   searchRefusedTimelineRead = whether any feed's timeline read in this run.
 //   timelineTweets = tweets this run still read from timelines (null: say nothing).
 //   xCodes = the X error codes the run's session saw (X_CODES_V1).
-function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, timelineTweets = null, xCodes = [] }) {
+function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, searchRefusedTimelineRead = true, timelineTweets = null, xCodes = [] }) {
   const codes = [...new Set(xCodes)].sort((a, b) => a - b);
   const code64 = codes.includes(X_CODE_SUSPENDED);
   const locked = codes.includes(X_CODE_LOCKED);
@@ -755,8 +762,9 @@ function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, ti
     if (acct.why) whys.push(acct.why);
     if (gateClosed) whys.push(`X search said: ${gate.closedMessage}`);
     if (searchRefusedStatus) {
-      whys.push(`X search refused the session (HTTP ${searchRefusedStatus}); the timelines read` +
-        (acct.guest === 'User' ? ' and the public profile looks normal' : ''));
+      whys.push(`X search refused the session (HTTP ${searchRefusedStatus})` +
+        (searchRefusedTimelineRead ? '; the timelines read' : '') +
+        (acct.guest === 'User' ? (searchRefusedTimelineRead ? ' and' : ';') + ' the public profile looks normal' : ''));
     }
     reason = `Couldn't check the X burner's account (${whys.join('; ') || 'no clear answer'}).`;
   }
@@ -1111,12 +1119,15 @@ async function runFeeds(rettiwt, cfg, opts = {}) {
   // what to do about it. auth_failed keeps its meaning: a suspended burner
   // whose timelines read does not set it (the blogs drop every tweet on it).
   try {
+    // ctx.searchRefused: search said 401/403 in this run, whether or not that
+    // feed's timeline then read (tcs-workflows#411 review).
     const refusedFeed = results.find(r => r.search_refused);
     const verdict = accountVerdict({
       acct,
       gate,
       authFailed,
-      searchRefusedStatus: refusedFeed ? (refusedFeed.search_refused_status || '401/403') : null,
+      searchRefusedStatus: ctx.searchRefused || (refusedFeed ? (refusedFeed.search_refused_status || '401/403') : null),
+      searchRefusedTimelineRead: results.some(r => r.via === 'timeline' && !r.error),
       xCodes: xCodes.list(),
       timelineTweets: results
         .filter(r => r.via === 'timeline' && !r.error)

@@ -130,17 +130,19 @@ new web client uses a new one, which rettiwt can't call yet. Since then:
   the account's own tweets-and-replies timeline (UserTweetsAndReplies). The
   run's later feeds skip search.
 - **When search answers 401/403** (since tcs-workflows#411), the timeline is
-  tried too. If it reads, the feed is OK and carries `search_refused`; the
-  run's later feeds skip search. If the timeline fails as well, for any
-  reason, the feed errors as before, search's 401/403 first, and
-  `auth_failed` is true. Before #411 a 401/403 skipped the timeline, so a
-  suspended burner that search refused set `auth_failed` while its timelines
-  still worked.
-  A later feed whose own timeline then fails says
-  `Search skipped: X refused it earlier in this run; timeline fallback failed: ...`,
-  without the 401/403, so a missing account or a 5xx there doesn't set
-  `auth_failed` for the whole run. `search_error` still holds the first
-  search error.
+  tried too. If it reads, the feed is OK and carries `search_refused`. Either
+  way the run's later feeds skip search: asking again only gets the same
+  refusal. Before #411 a 401/403 skipped the timeline, so a suspended burner
+  that search refused set `auth_failed` while its timelines still worked.
+  The refusal itself never goes into a feed's `error`, because `auth_failed`
+  reads the feeds' errors for 401/403 (#411 review: one refused search made
+  every tweet of the run drop, depending on the feed order). A feed whose
+  timeline then fails says `Search failed on page 1: X refused it; timeline
+  fallback failed: ...` (that feed) or `Search skipped: X refused it earlier
+  in this run; timeline fallback failed: ...` (later feeds). So only a
+  timeline that is itself refused (401/403) sets `auth_failed`; a missing
+  account or a 5xx there is that feed's error only. `search_error` holds the
+  first search error, with its status.
 - **When search returns no tweets,** the timeline is checked before the empty
   answer is believed. X has also answered the retired search with an empty
   success.

@@ -640,18 +640,37 @@ test('a search 403 does not taint later feeds: their own failures decide auth_fa
     assert.doesNotMatch(out.account_reason, /key is dead/);
     assert.equal(out.search_error.includes('403'), true, 'search_error still names the first error');
   }
-  // The same feed's own non-auth timeline failure after a search 403: errors as before #411, so auth_failed.
+  // The same feed's own non-auth timeline failure after a search 403: that feed's error only, without the 403, so
+  // the run's tweets aren't all dropped; search_error keeps the 403, and the account isn't called ok or refused.
   const rt = fake({ me: ME, search: err403(), users: { Acct: new Error('Request failed with status code 404') } });
   const out = await runFeeds(rt, cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
-  assert.match(out.feeds[0].error, /^Search failed on page 1: .*403; timeline fallback failed: .*404$/);
-  assert.equal(out.auth_failed, true);
+  assert.match(out.feeds[0].error, /^Search failed on page 1: X refused it; timeline fallback failed: .*404$/);
+  assert.doesNotMatch(out.feeds[0].error, /401|403|unauthorized|forbidden/i);
+  assert.equal(out.auth_failed, false);
+  assert.equal(out.account_state, 'unknown');
+  assert.equal(out.account_reason, "Couldn't check the X burner's account (X search refused the session (HTTP 403); the public profile looks normal).");
+  assert.equal(out.search_error.includes('403'), true);
+});
+
+test('feed order does not matter: [Gone, Acct] with a search 403 keeps Acct\'s tweets, auth_failed false (#411 review)', async () => {
+  const feeds = [{ username: 'Gone', display_name: 'Gone', key: 'gone' }, feedOf()];
+  const rt = fake({ me: ME, search: err403(), users: { Acct: ACC, Gone: new Error('Request failed with status code 404') }, pages: { 100: [[tw(1), tw(2)]] } });
+  const out = await runFeeds(rt, cfgOf(feeds), { guest: fakeGuest(USER_BODY) });
+  const [g, a] = out.feeds;
+  assert.match(g.error, /^Search failed on page 1: X refused it; timeline fallback failed: .*404$/);
+  assert.equal(a.error, null);
+  assert.equal(a.tweet_count, 2);
+  assert.equal(rt.calls.search, 1, 'the later feed skips search');
+  assert.equal(out.auth_failed, false);
+  assert.equal(out.account_state, 'unknown');
+  assert.match(out.account_reason, /X search refused the session \(HTTP 403\); the timelines read and the public profile looks normal/);
 });
 
 test('search 403, then the timeline 403 too: the feed errors as before, auth_failed, refused (#411)', async () => {
   const rt = fake({ me: ME, search: err403(), repliesError: err403() });
   const out = await runFeeds(rt, cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
   const f = out.feeds[0];
-  assert.match(f.error, /^Search failed on page 1: .*403; timeline fallback failed: .*403/);
+  assert.match(f.error, /^Search failed on page 1: X refused it; timeline fallback failed: .*403/);
   assert.ok(!('search_refused' in f));
   assert.equal(f.tweet_count, 0);
   assert.equal(out.auth_failed, true);
