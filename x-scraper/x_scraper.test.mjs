@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Rettiwt } from 'rettiwt-api';
 import {
   compileAnyWords,
   runFeeds,
@@ -16,6 +17,9 @@ import {
   accountVerdict,
   createXCodes,
   fileHandleStore,
+  makeGuestClient,
+  sessionUserId,
+  ACCOUNT_CHECK_TIMEOUT_MS,
   PAGE_SIZE,
   TIMELINE_MAX_PAGES,
   BURNER_DOCS,
@@ -37,8 +41,9 @@ const tw = (hours, extra = {}) => ({
 
 // A fake rettiwt: search() is a function or an Error to throw; pages = the timeline pages, page i has cursor `c<i+1>`.
 // me (#411) = what user.details() with no handle gives: an object, an Error to throw, or a function to call.
-// detailsError (#411) = an Error every user.details(<handle>) throws.
-function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Other2' } }, pages = {}, repliesError, me, detailsError } = {}) {
+// detailsError (#411) = an Error every user.details(<handle>) throws; a users entry that is an Error is thrown too.
+// userId (#411) = the session's own id, as rettiwt keeps it in user.config.userId.
+function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Other2' } }, pages = {}, repliesError, me, detailsError, userId } = {}) {
   const calls = { search: 0, details: 0, replies: 0, cursors: [] };
   return {
     calls,
@@ -50,6 +55,7 @@ function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Oth
       },
     },
     user: {
+      config: { userId },
       details: async (name) => {
         calls.details++;
         if (name === undefined && me !== undefined) {
@@ -57,6 +63,7 @@ function fake({ search, users = { Acct: ACC, Other2: { id: '300', userName: 'Oth
           return typeof me === 'function' ? me() : me;
         }
         if (name !== undefined && detailsError) throw detailsError;
+        if (users[name] instanceof Error) throw users[name];
         return users[name] || null;
       },
       replies: async (id, count, cursor) => {
@@ -504,15 +511,27 @@ test('account check, the guest lookup throws: unknown with the status and X code
   assert.equal(out.feeds[0].tweet_count, 1, 'the feeds are still read');
   noSecrets(out);
   // A status the message doesn't name is added; a guest client that can't be made is an error too.
-  const e2 = Object.assign(new Error('Unknown error'), { status: 500 });
+  const e2 = Object.assign(new Error('Unknown error'), { status: 503 });
   const out2 = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(e2) });
-  assert.equal(out2.account_check.guest_error, 'Unknown error; HTTP 500');
+  assert.equal(out2.account_check.guest_error, 'Unknown error; HTTP 503');
   const out3 = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: () => { throw new Error('no guest token'); } });
   assert.deepEqual(out3.account_check, { guest: 'error', guest_error: 'no guest token' });
   assert.equal(out3.account_state, 'unknown');
   // main() passes a function that makes the guest client
   const out4 = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: () => fakeGuest(USER_BODY) });
   assert.equal(out4.account_state, 'ok');
+});
+
+test('describeError: the 500 rettiwt gives an answerless failure is not a status; a real 500 is (#411 review)', async () => {
+  const guestError = async (e) => (await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(e) })).account_check.guest_error;
+  // TwitterError for a timeout: status defaults to 500, one empty detail.
+  const timedOut = Object.assign(new Error('timeout of 20000ms exceeded'), { status: 500, details: [{ code: undefined, message: undefined, name: undefined }] });
+  assert.equal(await guestError(timedOut), 'timeout of 20000ms exceeded');
+  assert.equal(await guestError(Object.assign(new Error('Unknown error'), { status: 500 })), 'Unknown error');
+  const real500 = Object.assign(new Error('Request failed'), { status: 500, details: [{ code: 131, message: 'Internal error' }] });
+  assert.equal(await guestError(real500), 'Request failed; HTTP 500; X code 131');
+  const real500NoCode = Object.assign(new Error('Request failed'), { status: 500, details: [{ message: 'Internal error' }] });
+  assert.equal(await guestError(real500NoCode), 'Request failed; HTTP 500');
 });
 
 test('account check, its own details fail: unknown, the guest is not asked, the feeds still read (#411)', async () => {
@@ -568,17 +587,20 @@ test('search gate: X closes search to a suspended account; suspended even when t
   noSecrets(out);
 });
 
-test('search gate: the gate error rettiwt throws (no data at all) counts too, with no handle known (#411)', async () => {
-  const thrown = Object.assign(new Error(GATE_MSG), { name: 'TWITTER_ERROR', status: 200, details: [{ message: GATE_MSG, type: 'Validation' }] });
-  const out = await runFeeds(fake({ search: thrown, pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]));
+test('search gate with no handle known; a thrown search error never feeds the gate (#411)', async () => {
+  const gate = createSearchGate();
+  const out = await runFeeds(fake({ search: gatedSearch(gate), pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]), { gate });
   assert.equal(out.account_state, 'suspended');
   assert.equal(out.account_check.search_gate, GATE_MSG);
   assert.match(out.account_reason, /^X burner is suspended \(X search turns it away/);
   assert.match(out.account_reason, /This run still got 1 tweet from timelines\.$/);
   assert.equal(out.feeds[0].via, 'timeline');
-  // An ordinary search failure is not kept as an X error.
-  const out2 = await runFeeds(fake({ search: SEARCH_DOWN, pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]));
-  assert.deepEqual(out2.account_check, { guest: 'skipped' });
+  // rettiwt 7.2.1 turns a gate with no data into a bare Error('Unknown error'): nothing is left to read
+  // (the review of #411 dropped the code that read thrown errors). An ordinary failure isn't kept either.
+  for (const thrown of [new Error('Unknown error'), SEARCH_DOWN]) {
+    const out2 = await runFeeds(fake({ search: thrown, pages: { 100: [[tw(1)]] } }), cfgOf([feedOf()]));
+    assert.deepEqual(out2.account_check, { guest: 'skipped' }, thrown.message);
+  }
 });
 
 test('search 403, then the timeline reads: the feed is OK with search_refused, auth_failed false, not ok (#411)', async () => {
@@ -594,7 +616,35 @@ test('search 403, then the timeline reads: the feed is OK with search_refused, a
   assert.equal(out.error_count, 0);
   assert.equal(out.search_down, true);
   assert.equal(out.account_state, 'unknown', 'ok needs no refusal');
-  assert.equal(out.account_reason, "Couldn't check the X burner's account (X search refused the session with HTTP 403, though the timelines read).");
+  assert.equal(out.account_reason,
+    "Couldn't check the X burner's account (X search refused the session (HTTP 403); the timelines read and the public profile looks normal).");
+});
+
+test('a search 403 does not taint later feeds: their own failures decide auth_failed (#411 review)', async () => {
+  const feeds = [feedOf(), { username: 'Gone', display_name: 'Gone', key: 'gone' }];
+  for (const [users, why] of [
+    [{ Acct: ACC }, /account @Gone not found$/],
+    [{ Acct: ACC, Gone: new Error('Request failed with status code 404') }, /status code 404$/],
+  ]) {
+    const rt = fake({ me: ME, search: err403(), users, pages: { 100: [[tw(1), tw(2)]] } });
+    const out = await runFeeds(rt, cfgOf(feeds), { guest: fakeGuest(USER_BODY) });
+    const [a, b] = out.feeds;
+    assert.equal(a.error, null);
+    assert.equal(a.search_refused, true);
+    assert.equal(rt.calls.search, 1, 'the later feed skips search');
+    assert.match(b.error, /^Search skipped: X refused it earlier in this run; timeline fallback failed: /);
+    assert.match(b.error, why);
+    assert.doesNotMatch(b.error, /401|403|unauthorized|forbidden/i);
+    assert.equal(out.auth_failed, false);
+    assert.notEqual(out.account_state, 'refused');
+    assert.doesNotMatch(out.account_reason, /key is dead/);
+    assert.equal(out.search_error.includes('403'), true, 'search_error still names the first error');
+  }
+  // The same feed's own non-auth timeline failure after a search 403: errors as before #411, so auth_failed.
+  const rt = fake({ me: ME, search: err403(), users: { Acct: new Error('Request failed with status code 404') } });
+  const out = await runFeeds(rt, cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY) });
+  assert.match(out.feeds[0].error, /^Search failed on page 1: .*403; timeline fallback failed: .*404$/);
+  assert.equal(out.auth_failed, true);
 });
 
 test('search 403, then the timeline 403 too: the feed errors as before, auth_failed, refused (#411)', async () => {
@@ -618,17 +668,25 @@ test('precedence in a run: suspended beats refused (auth_failed kept), refused b
   assert.match(out.account_reason, /This run still got 0 tweets from timelines\.$/);
   const out2 = await runFeeds(fake({ me: ME, search: err403(), repliesError: err403() }), cfgOf([feedOf()]), { guest: fakeGuest(new Error('boom')) });
   assert.equal(out2.account_state, 'refused');
+  const OTHER_GATE = 'InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (SomeOtherGate)';
   const gate = createSearchGate();
-  gate.record({ errors: [{ message: 'InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (SomeOtherGate)' }] });
+  gate.record({ errors: [{ message: OTHER_GATE, path: ['search_by_raw_query', 'search_timeline', 'timeline'] }] });
   const out3 = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { gate, guest: fakeGuest(USER_BODY) });
-  assert.equal(out3.account_state, 'unknown', 'another closed gate: not ok');
+  assert.equal(out3.account_state, 'unknown', 'another closed gate on search: not ok');
   assert.match(out3.account_reason, /X search said: .*SomeOtherGate/);
+  // The same gate next to a timeline answer (#411 review): only in x_errors.
+  const gate2 = createSearchGate();
+  gate2.record({ errors: [{ message: OTHER_GATE, path: ['user', 'result', 'timeline'] }] });
+  const out4 = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { gate: gate2, guest: fakeGuest(USER_BODY) });
+  assert.equal(out4.account_state, 'ok');
+  assert.deepEqual(out4.account_check, { guest: 'User', x_errors: [OTHER_GATE] });
 });
 
 test('accountVerdict: suspended > refused > unknown; ok only with User, no closed gate, no refusal (#411)', () => {
+  // A message, or [message, path].
   const gateOf = (msgs = []) => {
     const g = createSearchGate();
-    g.record({ errors: msgs.map((message) => ({ message })) });
+    g.record({ errors: msgs.map((m) => (Array.isArray(m) ? { message: m[0], path: m[1] } : { message: m })) });
     return g;
   };
   const acct = (guest, extra = {}) => ({ handle: 'Burner', guest, guest_error: null, guest_message: null, own_error: null, why: null, ...extra });
@@ -642,7 +700,11 @@ test('accountVerdict: suspended > refused > unknown; ok only with User, no close
   assert.equal(state(acct('not_found', { why: 'x' }), gateOf(), false), 'unknown');
   assert.equal(state(acct('skipped', { handle: null, why: 'no guest client' }), gateOf(), false), 'unknown');
   assert.equal(state(acct('User'), gateOf(), false, 403), 'unknown');
-  assert.equal(state(acct('User'), gateOf(['InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (SomeOtherGate)']), false), 'unknown');
+  const other = 'InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (SomeOtherGate)';
+  assert.equal(state(acct('User'), gateOf([[other, ['search_by_raw_query', 'search_timeline', 'timeline']]]), false), 'unknown');
+  assert.equal(state(acct('User'), gateOf([[other, ['search_timeline']]]), false), 'unknown');
+  assert.equal(state(acct('User'), gateOf([other]), false), 'ok', 'a gate without a search path does not block ok');
+  assert.equal(state(acct('User'), gateOf([[GATE_MSG, ['user', 'result']]]), false), 'suspended', 'the suspended gate counts anywhere');
   assert.equal(state(acct('User'), gateOf(['_Missing: No status found with that ID.']), false), 'ok', 'an ordinary partial error is not a gate');
   const v = accountVerdict({ acct: acct('Suspended', { guest_message: 'User is suspended' }), gate: gateOf(), authFailed: false });
   assert.ok(v.reason.endsWith(BURNER_DOCS), 'no tweet count when none is given');
@@ -675,8 +737,8 @@ test('the gate middleware reads only response.data, never throws, keeps 200 char
   for (let i = 0; i < 15; i++) g.middleware({ data: { errors: [{ message: `e${i}` }, { message: 'e0' }] } });
   assert.equal(g.messages.length, 10);
   assert.equal(new Set(g.messages).size, 10, 'no repeats');
-  assert.doesNotThrow(() => g.recordError(undefined));
-  assert.doesNotThrow(() => g.recordError({ get message() { throw new Error('boom'); } }));
+  assert.doesNotThrow(() => g.middleware({ data: { errors: [{ message: 'Closed gate x', path: 'not an array' }, { message: 'Closed gate y', path: [null, {}] }] } }));
+  assert.equal(g.closedMessage, null, 'no search path, no closed search gate');
 });
 
 // ── tcs-workflows#411 follow-up: X's error codes (X_CODES_V1) and the last known handle (.burner-handle) ──
@@ -689,14 +751,16 @@ const xErr = (status, code, text = `X error ${code}`) => Object.assign(new Error
   config: { headers: { cookie: SECRET } },
 });
 const storeOf = (cached, writes = []) => ({ read: () => cached, write: (h) => { writes.push(h); } });
+// .burner-handle's text since the #411 review: the handle and the session's user id.
+const cacheOf = (handle, userId) => JSON.stringify({ handle, user_id: userId });
 const reason64 = (who) => `${who} is suspended: X says "Your account is suspended and is not permitted to access this feature" (code 64).`;
 
 test('the 14:21Z shape: every session call 403 with code 64, the guest says Suspended via the cached handle: suspended (#411)', async () => {
   const e64 = xErr(403, 64, CODE64_TEXT);
   const writes = [];
   const guest = fakeGuest(SUSPENDED_BODY);
-  const rt = fake({ me: e64, search: e64, detailsError: e64, repliesError: e64 });
-  const out = await runFeeds(rt, cfgOf([feedOf(), { username: 'Two', display_name: 'Two', key: 'two' }]), { guest, handleStore: storeOf('RedRocketDad', writes) });
+  const rt = fake({ me: e64, search: e64, detailsError: e64, repliesError: e64, userId: '900' });
+  const out = await runFeeds(rt, cfgOf([feedOf(), { username: 'Two', display_name: 'Two', key: 'two' }]), { guest, handleStore: storeOf(cacheOf('RedRocketDad', '900'), writes) });
   assert.deepEqual(guest.calls, [{ resource: 'USER_DETAILS_BY_USERNAME', args: { id: 'RedRocketDad' } }]);
   assert.deepEqual(writes, [], 'nothing new to write');
   assert.equal(out.account_state, 'suspended');
@@ -790,22 +854,69 @@ test('X codes: 64 beats the refused codes; other codes and the guest\'s own code
 
 test('the handle cache: written only when it changed, never fails the run, junk ignored (#411)', async () => {
   const writes = [];
-  await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('Burner', writes) });
-  assert.deepEqual(writes, [], 'the same handle is not written again');
-  await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('OldBurner', writes) });
-  assert.deepEqual(writes, ['Burner']);
+  const ok = (store, userId = '900') => runFeeds(fake({ me: ME, search: okSearch, userId }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: store });
+  await ok(storeOf(cacheOf('Burner', '900'), writes));
+  assert.deepEqual(writes, [], 'the same handle and id are not written again');
+  await ok(storeOf(cacheOf('OldBurner', '900'), writes));
+  await ok(storeOf('Burner', writes));
+  await ok(storeOf(null, writes), undefined);
+  assert.deepEqual(writes, [cacheOf('Burner', '900'), cacheOf('Burner', '900'), cacheOf('Burner', '900')],
+    'a new handle, the old plain-text cache, and (no session id) the id from the own lookup');
   const broken = { read: () => { throw new Error('EACCES'); }, write: () => { throw new Error('EROFS'); } };
-  const out = await runFeeds(fake({ me: ME, search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: broken });
+  const out = await ok(broken);
   assert.equal(out.account_state, 'ok');
   assert.equal(out.feeds[0].tweet_count, 1);
-  const guest = fakeGuest(USER_BODY);
-  const out2 = await runFeeds(fake({ me: new Error('boom'), search: okSearch }), cfgOf([feedOf()]), { guest, handleStore: storeOf('not a handle!') });
-  assert.equal(guest.calls.length, 0, 'a junk cache is not used');
-  assert.equal(out2.account_check.guest, 'skipped');
-  const out3 = await runFeeds(fake({ me: new Error('boom'), search: okSearch }), cfgOf([feedOf()]), { guest: fakeGuest(USER_BODY), handleStore: storeOf('@Burner\n') });
+  const failing = (store, userId = '900') => {
+    const guest = fakeGuest(USER_BODY);
+    return runFeeds(fake({ me: new Error('boom'), search: okSearch, userId }), cfgOf([feedOf()]), { guest, handleStore: store })
+      .then((o) => ({ o, guest }));
+  };
+  for (const junk of ['not a handle!', '{"handle":"Burner"}', '{"handle":"bad handle!","user_id":"900"}', '{nope']) {
+    const { o, guest } = await failing(storeOf(junk));
+    assert.equal(guest.calls.length, 0, `a junk cache is not used: ${junk}`);
+    assert.equal(o.account_check.guest, 'skipped');
+  }
+  const { o: out3 } = await failing(storeOf(cacheOf('@Burner', '900')));
   assert.equal(out3.account_handle, 'Burner');
+  assert.equal(out3.account_check.handle_cached, true);
   assert.equal(out3.account_state, 'unknown', 'guest User, but the own lookup failed');
   assert.match(out3.account_reason, /its own account lookup failed: boom/);
+});
+
+test('after an account swap the old cached handle is not used: its user id must be this key\'s (#411 review)', async () => {
+  // A new account whose first own lookups fail (here code 326) must not be blamed for the old one's suspension.
+  const e326 = xErr(403, 326);
+  const run = (cache, userId) => {
+    const guest = fakeGuest(SUSPENDED_BODY);
+    return runFeeds(fake({ me: e326, search: okSearch, userId }), cfgOf([feedOf()]), { guest, handleStore: storeOf(cache) })
+      .then((out) => ({ out, guest }));
+  };
+  const cases = [
+    ['another account\'s cache', cacheOf('RedRocketDad', '111'), '900'],
+    ['the session id can\'t be read', cacheOf('RedRocketDad', '900'), undefined],
+    ['the plain-text cache of 48b8ebd', 'RedRocketDad', '900'],
+  ];
+  for (const [name, cache, userId] of cases) {
+    const { out, guest } = await run(cache, userId);
+    assert.equal(guest.calls.length, 0, name);
+    assert.equal(out.account_handle, null, name);
+    assert.notEqual(out.account_state, 'suspended', name);
+    assert.equal(out.account_state, 'refused', `${name}: the new account's own code 326`);
+  }
+  const { out, guest } = await run(cacheOf('RedRocketDad', '900'), '900');
+  assert.equal(guest.calls.length, 1, 'the same key: the cache is used');
+  assert.equal(out.account_state, 'suspended');
+});
+
+test('sessionUserId reads the key\'s twid with the real rettiwt (no call to X); the guest client has the timeout (#411 review)', () => {
+  const key = Buffer.from('auth_token=dummy;ct0=dummy;twid="u=1234567890";').toString('base64');
+  assert.equal(sessionUserId(new Rettiwt({ apiKey: key })), '1234567890');
+  const guest = makeGuestClient();
+  assert.equal(sessionUserId(guest), null, 'a guest has no id');
+  assert.equal(guest.user.config.instance.defaults.timeout, ACCOUNT_CHECK_TIMEOUT_MS);
+  for (const junk of [undefined, null, {}, { user: {} }, { user: { config: { userId: 'abc' } } }, { get user() { throw new Error('boom'); } }]) {
+    assert.equal(sessionUserId(junk), null);
+  }
 });
 
 test('fileHandleStore: reads, writes, and never throws (a temp folder, not the real .burner-handle) (#411)', () => {

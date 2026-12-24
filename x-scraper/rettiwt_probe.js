@@ -36,7 +36,9 @@ import { Rettiwt, TweetFilter } from 'rettiwt-api';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createSearchGate, checkAccount, accountVerdict, createXCodes, fileHandleStore, HANDLE_PATH } from './x_scraper.js';
+import {
+  createSearchGate, checkAccount, accountVerdict, createXCodes, fileHandleStore, HANDLE_PATH, makeGuestClient,
+} from './x_scraper.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const AUTH_PATH = join(__dirname, '.rettiwt-auth');
@@ -136,18 +138,13 @@ async function main() {
   }
   const filter = new TweetFilter({ fromUsers: ['NASA'], startDate: new Date(Date.now() - 3 * 86400 * 1000) });
   const search = await probe('tweet.search(from:NASA, 3 days) [what x_scraper.js tries first]', async () => {
-    try {
-      const r = await rettiwt.tweet.search(filter, 5);
-      // tcs-workflows#411: NASA posts every day. 0 tweets is what the
-      // suspended burner got (HTTP 200, the gate error dropped by rettiwt).
-      if (!r || !Array.isArray(r.list) || r.list.length === 0) {
-        throw new Error('0 tweets from:NASA in 3 days: search is not working for this account');
-      }
-      return r;
-    } catch (e) {
-      gate.recordError(e);
-      throw e;
+    const r = await rettiwt.tweet.search(filter, 5);
+    // tcs-workflows#411: NASA posts every day. 0 tweets is what the
+    // suspended burner got (HTTP 200, the gate error dropped by rettiwt).
+    if (!r || !Array.isArray(r.list) || r.list.length === 0) {
+      throw new Error('0 tweets from:NASA in 3 days: search is not working for this account');
     }
+    return r;
   });
   results.push(search);
   results.push(await probe(`tweet.details(${TWEET_ID})`, () => rettiwt.tweet.details(TWEET_ID)));
@@ -156,8 +153,9 @@ async function main() {
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): our own handle, looked up as a guest.
   // When X refuses even the own lookup, the scraper's last known handle
   // (.burner-handle) stands in. The probe only reads that file.
+  // The guest client has rettiwt's own request timeout, as in x_scraper.js.
   const handleFile = fileHandleStore(HANDLE_PATH);
-  const acct = await checkAccount(rettiwt, () => new Rettiwt(), {
+  const acct = await checkAccount(rettiwt, makeGuestClient, {
     xCodes,
     handleStore: { read: () => handleFile.read(), write: () => {} },
   });

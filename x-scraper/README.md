@@ -131,10 +131,16 @@ new web client uses a new one, which rettiwt can't call yet. Since then:
   run's later feeds skip search.
 - **When search answers 401/403** (since tcs-workflows#411), the timeline is
   tried too. If it reads, the feed is OK and carries `search_refused`; the
-  run's later feeds skip search. If the timeline is refused as well, the feed
-  errors as before and `auth_failed` is true. Before #411 a 401/403 skipped
-  the timeline, so a suspended burner that search refused set `auth_failed`
-  while its timelines still worked.
+  run's later feeds skip search. If the timeline fails as well, for any
+  reason, the feed errors as before, search's 401/403 first, and
+  `auth_failed` is true. Before #411 a 401/403 skipped the timeline, so a
+  suspended burner that search refused set `auth_failed` while its timelines
+  still worked.
+  A later feed whose own timeline then fails says
+  `Search skipped: X refused it earlier in this run; timeline fallback failed: ...`,
+  without the 401/403, so a missing account or a 5xx there doesn't set
+  `auth_failed` for the whole run. `search_error` still holds the first
+  search error.
 - **When search returns no tweets,** the timeline is checked before the empty
   answer is believed. X has also answered the retired search with an empty
   success.
@@ -184,17 +190,25 @@ every run now says what state the account is in.
    doesn't exist.
 
 The check never stops the feeds and never fails the run. Each call gets 20
-seconds. It reads only the answer's body: the headers and request config
+seconds; the guest client also has rettiwt's own 20-second request timeout,
+so a hung guest request can't keep the process alive after the output is
+written. It reads only the answer's body: the headers and request config
 carry the session's cookies.
 
 **The last known handle (`.burner-handle`).** X flips a suspended account
 between read-only and fully refused: at 13:54Z on 2026-12-24 the burner's
 session still read, and at 14:21Z every call failed, its own details too. So
-each successful own lookup writes the handle to `.burner-handle`, next to
-`.rettiwt-auth`, but only when it changed. When the own lookup fails, the
-guest check uses that handle (`account_check.handle_cached: true`). Without
-one, the guest check is skipped. A read or write error never fails the run.
-The handle isn't a secret: it is in the public docs.
+each successful own lookup writes `{"handle": ..., "user_id": ...}` to
+`.burner-handle`, next to `.rettiwt-auth`, but only when it changed. When the
+own lookup fails, the guest check uses that handle
+(`account_check.handle_cached: true`), but only when its `user_id` is the
+current key's. rettiwt reads that id from the key's `twid` cookie, without
+calling X. After an account swap, the new account's failed first lookups
+are then never blamed on the old account's suspension. The file isn't used
+when it isn't the JSON above, as with the plain handle an earlier build
+wrote, or when the key's id can't be read. Without a usable handle, the
+guest check is skipped. A read or write error never fails the run. Neither
+value is a secret: the handle is in the public docs, and the id is public on X.
 
 **X's error codes** (`X_CODES_V1`). Every error the burner's session gets (its
 own lookup, search, the timeline reads) can carry X's error codes. The run
@@ -215,7 +229,11 @@ answers HTTP 200 with an error next to a partial answer:
 rettiwt-api drops that error and returns an empty list, so the scraper reads
 every answer's body through rettiwt's `responseMiddleware` and keeps X's
 error messages. That gate means suspended, even when the guest check couldn't
-tell.
+tell. Another "Closed gate" counts against `ok` only when it is on search's
+own answer (its `path` includes `search_timeline` or `search_by_raw_query`);
+next to a timeline answer it only shows in `x_errors`.
+The gate isn't seen when X sends it with no data at all: rettiwt 7.2.1 throws
+that as a bare `Unknown error`, and the message is gone.
 
 **`account_state`**, by precedence:
 
@@ -223,7 +241,7 @@ tell.
 |---|---|---|
 | `suspended` | the guest lookup says Suspended, search's gate says so, or X code 64 | make a new burner account; a new key won't help |
 | `refused` | `auth_failed` (401/403 on search and on the timeline), or X code 326 (locked) or 32/89/215 (dead key) | locked: unlock it in the browser or a new account; otherwise run `rettiwt_probe.js`, then a new key or a new account |
-| `unknown` | the check couldn't tell (a lookup failed, the handle wasn't found as guest, another gate, or search refused while the timelines read) | read `account_reason` |
+| `unknown` | the check couldn't tell (a lookup failed, the handle wasn't found as guest, another gate on search, or search refused while the timelines read) | read `account_reason` |
 | `ok` | the guest lookup says User, the own lookup worked, no search gate, nothing refused | nothing |
 
 `auth_failed` keeps its meaning. A suspended account whose timelines still
@@ -234,7 +252,7 @@ read does not set it, because the blogs drop every tweet when it is true.
 | Field | Where | Meaning |
 |---|---|---|
 | `account_state` | the run | `ok`, `suspended`, `refused` or `unknown` (above) |
-| `account_handle` | the run | the burner's handle, or `null` when its own lookup failed |
+| `account_handle` | the run | the burner's handle: from its own lookup, else from `.burner-handle` (`handle_cached`), else `null` |
 | `account_reason` | the run | one plain sentence on what is wrong and what to do; `null` when `ok`. For `suspended` it also says how many tweets the run still got from timelines |
 | `account_check.guest` | the run | `User`, `Suspended`, `not_found`, `error`, or `skipped` (the own-handle lookup failed and no handle was cached, so the guest wasn't asked) |
 | `account_check.handle_cached` | the run, when used | the own lookup failed, so the guest check used `.burner-handle` |
@@ -257,8 +275,8 @@ it, because `x_scraper.js` imports it.
 `mutants296.cjs` breaks one rule at a time and checks that the tests catch it.
 
 ```
-node --test x_scraper.test.mjs      # 47 tests
-node mutants296.cjs                 # 47 mutants (one, "cap is max_per_feed", is skipped since #318)
+node --test x_scraper.test.mjs      # 51 tests
+node mutants296.cjs                 # 54 mutants (one, "cap is max_per_feed", is skipped since #318)
 ```
 
 On the VPS, run them in a scratch copy that links `node_modules` to

@@ -289,9 +289,6 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       result = await searchWithRetry(rettiwt, filter, PAGE_SIZE, cursor);
     } catch (e) {
       const searchError = `Search failed on page ${page}: ${e.message}`;
-      // SEARCH_GATE_V1 (tcs-workflows#411): when X sends the gate error with
-      // no data at all, rettiwt throws it instead of passing it on.
-      if (ctx.gate) ctx.gate.recordError(e);
       // X_CODES_V1 (tcs-workflows#411): keep X's error codes (64 = suspended).
       if (ctx.xCodes) ctx.xCodes.record(e);
       // SEARCH_REFUSED_V1 (tcs-workflows#411, 2026-12-24). Auth errors used to
@@ -299,12 +296,18 @@ async function scrapeFeed(rettiwt, feed, startDate, maxPerFeed, ctx = {}) {
       // search answered our suspended burner with 403 while its timelines
       // still read, so auth_failed went true and the blogs said the apiKey was
       // dead: the wrong fix. Now the timeline is tried here too. If it reads,
-      // the feed is OK and keeps search_refused; if it is refused as well, the
-      // feed errors as before (search error first) and auth_failed stays true.
+      // the feed is OK and keeps search_refused.
       if (page === 1 && collected.length === 0 && isAuthError(e.message)) {
-        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError: ctx.searchError || searchError, xCodes: ctx.xCodes });
+        const fb = await fromTimeline(rettiwt, feed, startDate, maxPerFeed, { searchError, xCodes: ctx.xCodes });
+        // The timeline failed too, for any reason (refused, or the account
+        // missing, or 5xx after retries): this feed errors as it did before
+        // #411, search's 401/403 first, so auth_failed stays true. Nothing was
+        // read and search refused us.
         if (fb.error) return fb;
+        // Later feeds skip search. searchRefused, not the 401/403 text, goes
+        // to them: their own timeline failures must not read as auth failures.
         ctx.searchDown = true;
+        ctx.searchRefused = authStatus(e) || '401/403';
         ctx.searchError = ctx.searchError || searchError;
         return { ...fb, search_refused: true, search_refused_status: authStatus(e) };
       }
@@ -396,10 +399,15 @@ async function fromTimeline(rettiwt, feed, startDate, maxPerFeed, ctx) {
     // X_CODES_V1 (tcs-workflows#411): keep X's error codes.
     if (ctx && ctx.xCodes) ctx.xCodes.record(e);
     // Keeps the search error first, so "Search failed" readers still match
-    // and a 401/403 here still trips auth_failed below.
+    // and a 401/403 here still trips auth_failed below. After an earlier
+    // feed's search was refused (tcs-workflows#411), the prefix says so
+    // without the 401/403: this feed's own failure decides auth_failed.
+    const prefix = ctx.searchRefused
+      ? 'Search skipped: X refused it earlier in this run'
+      : (ctx.searchError || 'Search skipped');
     return {
       tweets: [],
-      error: `${ctx.searchError || 'Search skipped'}; timeline fallback failed: ${e.message}`,
+      error: `${prefix}; timeline fallback failed: ${e.message}`,
       via: 'timeline',
     };
   }
@@ -459,7 +467,10 @@ function createXCodes() {
 
 // ACCOUNT_CHECK_V1, the handle when X refuses even the own-account lookup
 // (14:21Z): the last handle that lookup gave, kept in .burner-handle next to
-// .rettiwt-auth. Not a secret (the handle is in the public docs). A read or
+// .rettiwt-auth as {"handle": ..., "user_id": ...}. It is used only when its
+// user_id is the current key's: after an account swap, a new account whose
+// first lookups fail must not be blamed for the old one's suspension. Not a
+// secret (the handle is in the public docs, the id is public on X). A read or
 // write error never fails the run.
 const HANDLE_PATH = join(dirname(AUTH_PATH), '.burner-handle');
 
@@ -467,6 +478,45 @@ const HANDLE_PATH = join(dirname(AUTH_PATH), '.burner-handle');
 function cleanHandle(h) {
   const s = String(h ?? '').trim().replace(/^@/, '');
   return /^\w{1,15}$/.test(s) ? s : null;
+}
+
+// An X user id (digits only), else null.
+function cleanUserId(id) {
+  const s = String(id ?? '').trim();
+  return /^\d{1,25}$/.test(s) ? s : null;
+}
+
+// The session's own user id. rettiwt 7.2.1 reads it from the key's twid
+// cookie when the client is made (AuthService.getUserId, no call to X) and
+// keeps it as config.userId. Only that id is read, no other cookie field.
+// null when it can't be read: then the cache isn't used.
+function sessionUserId(rettiwt) {
+  try {
+    return cleanUserId(rettiwt && rettiwt.user && rettiwt.user.config && rettiwt.user.config.userId);
+  } catch {
+    return null;
+  }
+}
+
+// The guest client (no apiKey) for ACCOUNT_CHECK_V1, with rettiwt's own
+// request timeout: every one of its requests uses it, the guest token too.
+// withTimeout only stops waiting, and a hung request would keep the process
+// alive after stdout is written (the n8n SSH node waits for the exit).
+function makeGuestClient() {
+  return new Rettiwt({ timeout: ACCOUNT_CHECK_TIMEOUT_MS });
+}
+
+// .burner-handle's text, read. Anything but {"handle", "user_id"} (the plain
+// handle 48b8ebd wrote, or junk) is unusable: null.
+function parseHandleCache(text) {
+  try {
+    const j = JSON.parse(String(text ?? ''));
+    const handle = cleanHandle(j && j.handle);
+    const userId = cleanUserId(j && j.user_id);
+    return handle && userId ? { handle, user_id: userId } : null;
+  } catch {
+    return null;
+  }
 }
 
 function fileHandleStore(path) {
@@ -478,9 +528,9 @@ function fileHandleStore(path) {
         return null;
       }
     },
-    write(handle) {
+    write(text) {
       try {
-        writeFileSync(path, `${handle}\n`, 'utf-8');
+        writeFileSync(path, `${text}\n`, 'utf-8');
       } catch { /* never fails the run */ }
     },
   };
@@ -496,6 +546,15 @@ function fileHandleStore(path) {
 // this run-level collector keeps the messages. It reads only `response.data`:
 // the headers and config carry the session's cookies. It never throws: a throw
 // there would turn a good answer into an error inside rettiwt.
+// Only a gate on search's own answer (its `path` includes search_timeline or
+// search_by_raw_query), or the suspended gate, counts against `ok`: another
+// "Closed gate" next to a healthy timeline answer goes to x_errors only.
+// Not seen: a 200 with errors and NO data. rettiwt 7.2.1 throws that as a
+// TwitterError, which its default ErrorService then replaces with a bare
+// Error('Unknown error'), so the message is gone. That ErrorService isn't in
+// rettiwt's public exports, so there's no safe way to wrap it; only the
+// partial-data answer (the case measured on 12-24) reaches the gate.
+const SEARCH_PATHS = ['search_timeline', 'search_by_raw_query'];
 function createSearchGate() {
   const gate = {
     messages: [],
@@ -507,19 +566,11 @@ function createSearchGate() {
         const full = String((err && err.message) || '');
         if (!full) continue;
         const msg = full.slice(0, 200);
+        const fromSearch = Array.isArray(err.path) && err.path.some((p) => SEARCH_PATHS.includes(String(p)));
         if (full.includes(SUSPENDED_GATE) && !gate.suspendedMessage) gate.suspendedMessage = msg;
-        if (/closed gate/i.test(full) && !gate.closedMessage) gate.closedMessage = msg;
+        if (fromSearch && /closed gate/i.test(full) && !gate.closedMessage) gate.closedMessage = msg;
         if (!gate.messages.includes(msg) && gate.messages.length < GATE_MAX_MESSAGES) gate.messages.push(msg);
       }
-    },
-    // A search error rettiwt threw (the gate with no data): kept only when it
-    // is a gate, so ordinary failures stay out of x_errors.
-    recordError(e) {
-      try {
-        const errors = [{ message: e && e.message }];
-        if (e && Array.isArray(e.details)) errors.push(...e.details.map((d) => ({ message: d && d.message })));
-        if (errors.some((x) => /closed gate|LatestTabSrpDeny/i.test(String(x.message || '')))) gate.record({ errors });
-      } catch { /* the check is extra */ }
     },
     middleware(response) {
       try {
@@ -536,10 +587,13 @@ function describeError(e) {
   const msg = String((e && e.message) || e || 'unknown error').slice(0, 200);
   const parts = [];
   const status = e && e.status;
-  if (status && !msg.includes(String(status))) parts.push(`HTTP ${status}`);
-  const codes = e && Array.isArray(e.details)
-    ? e.details.map((d) => d && d.code).filter((c) => c !== undefined && c !== null)
-    : [];
+  const details = e && Array.isArray(e.details) ? e.details : [];
+  const codes = details.map((d) => d && d.code).filter((c) => c !== undefined && c !== null);
+  // rettiwt's TwitterError says 500 when there was no answer at all (a
+  // timeout, a refused connection), with an empty detail: that's no status.
+  const answered = details.some((d) => d && ((d.code !== undefined && d.code !== null) || d.message));
+  const realStatus = status && !(Number(status) === 500 && !answered);
+  if (realStatus && !msg.includes(String(status))) parts.push(`HTTP ${status}`);
   if (codes.length > 0) parts.push(`X code${codes.length > 1 ? 's' : ''} ${codes.join(', ')}`);
   return parts.length > 0 ? `${msg}; ${parts.join('; ')}` : msg;
 }
@@ -593,15 +647,18 @@ async function checkAccount(rettiwt, guestSource, { timeoutMs = ACCOUNT_CHECK_TI
     acct.why = 'no guest client';
     return acct;
   }
+  const sessionId = sessionUserId(rettiwt);
   let cached = null;
   if (handleStore) {
     try {
-      cached = cleanHandle(await handleStore.read());
+      cached = parseHandleCache(await handleStore.read());
     } catch { /* no cache, then */ }
   }
+  let ownId = null;
   try {
     const me = await withTimeout(() => rettiwt.user.details(), timeoutMs, 'its own account lookup');
     acct.handle = cleanHandle(me && me.userName);
+    ownId = cleanUserId(me && me.id);
     if (!acct.handle) acct.own_error = 'no handle in the answer';
   } catch (e) {
     if (xCodes) xCodes.record(e);
@@ -610,13 +667,16 @@ async function checkAccount(rettiwt, guestSource, { timeoutMs = ACCOUNT_CHECK_TI
   const whys = [];
   if (acct.own_error) whys.push(`its own account lookup failed: ${acct.own_error}`);
   // Written only when it changed, so most runs don't write at all.
-  if (acct.handle && handleStore && acct.handle !== cached) {
+  const entry = { handle: acct.handle, user_id: sessionId || ownId };
+  if (acct.handle && entry.user_id && handleStore &&
+      !(cached && cached.handle === entry.handle && cached.user_id === entry.user_id)) {
     try {
-      await handleStore.write(acct.handle);
+      await handleStore.write(JSON.stringify(entry));
     } catch { /* never fails the run */ }
   }
-  if (!acct.handle && cached) {
-    acct.handle = cached;
+  // Only this key's own cached handle (see HANDLE_PATH).
+  if (!acct.handle && cached && sessionId && cached.user_id === sessionId) {
+    acct.handle = cached.handle;
     acct.handle_cached = true;
   }
   if (!acct.handle) {
@@ -692,7 +752,10 @@ function accountVerdict({ acct, gate, authFailed, searchRefusedStatus = null, ti
     const whys = [];
     if (acct.why) whys.push(acct.why);
     if (gateClosed) whys.push(`X search said: ${gate.closedMessage}`);
-    if (searchRefusedStatus) whys.push(`X search refused the session with HTTP ${searchRefusedStatus}, though the timelines read`);
+    if (searchRefusedStatus) {
+      whys.push(`X search refused the session (HTTP ${searchRefusedStatus}); the timelines read` +
+        (acct.guest === 'User' ? ' and the public profile looks normal' : ''));
+    }
     reason = `Couldn't check the X burner's account (${whys.join('; ') || 'no clear answer'}).`;
   }
 
@@ -851,7 +914,11 @@ async function main() {
 
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): the guest client is made inside the
   // check, so a failure there only makes the account state unknown.
-  const out = await runFeeds(rettiwt, cfg, { gate, guest: () => new Rettiwt(), handleStore: fileHandleStore(HANDLE_PATH) });
+  const out = await runFeeds(rettiwt, cfg, {
+    gate,
+    guest: makeGuestClient,
+    handleStore: fileHandleStore(HANDLE_PATH),
+  });
   const results = out.feeds;
   const fileMode = !!cfg.run_id;
   const authFailed = out.auth_failed;
@@ -917,7 +984,7 @@ async function runFeeds(rettiwt, cfg, opts = {}) {
   const gate = opts.gate || createSearchGate();
   // X_CODES_V1 (tcs-workflows#411): every session error's X codes, run-wide.
   const xCodes = opts.xCodes || createXCodes();
-  const ctx = { searchDown: false, searchError: null, gate, xCodes };
+  const ctx = { searchDown: false, searchError: null, searchRefused: null, gate, xCodes };
 
   // ACCOUNT_CHECK_V1 (tcs-workflows#411): once, before the feeds. It never
   // throws and never stops them being read.
@@ -1079,6 +1146,9 @@ export {
   createXCodes,
   fileHandleStore,
   HANDLE_PATH,
+  ACCOUNT_CHECK_TIMEOUT_MS,
+  makeGuestClient,
+  sessionUserId,
   PAGE_SIZE,
   TIMELINE_MAX_PAGES,
   BURNER_DOCS,

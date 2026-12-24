@@ -32,9 +32,8 @@ const MUTANTS = [
   // tcs-workflows#411
   ['#411 search_refused not kept', 'return { ...fb, search_refused: true', 'return { ...fb, search_refused: false'],
   ['#411 a refused timeline still counts as read', '        if (fb.error) return fb;\n', ''],
-  ['#411 refused search never marks search_down', '        ctx.searchDown = true;\n        ctx.searchError = ctx.searchError || searchError;\n        return { ...fb', '        ctx.searchError = ctx.searchError || searchError;\n        return { ...fb'],
+  ['#411 refused search never marks search_down', "        ctx.searchDown = true;\n        ctx.searchRefused = authStatus(e) || '401/403';", "        ctx.searchRefused = authStatus(e) || '401/403';"],
   ['#411 gate ignores the suspended marker', 'if (full.includes(SUSPENDED_GATE) && !gate.suspendedMessage)', 'if (false && !gate.suspendedMessage)'],
-  ['#411 thrown gate errors not kept', '      if (ctx.gate) ctx.gate.recordError(e);\n', ''],
   ['#411 middleware can throw', '      try {\n        gate.record(response && response.data);\n      } catch { /* the check is extra */ }', '      gate.record(response.data);'],
   ['#411 middleware reads the headers', 'gate.record(response && response.data);', 'gate.record(response && (response.headers, response.data));'],
   ['#411 guest lookup reads the headers', 'readGuestAnswer(res ? res.data : undefined)', 'readGuestAnswer(res ? (res.headers, res.data) : undefined)'],
@@ -53,9 +52,18 @@ const MUTANTS = [
   ['#411 search codes not kept', '      if (ctx.xCodes) ctx.xCodes.record(e);\n      // SEARCH_REFUSED_V1', '      // SEARCH_REFUSED_V1'],
   ['#411 fromTimeline codes not kept', '    if (ctx && ctx.xCodes) ctx.xCodes.record(e);\n', ''],
   ['#411 timeline-check codes not kept', '      if (ctx.xCodes) ctx.xCodes.record(e);\n      // The check is extra', '      // The check is extra'],
-  ['#411 refused-search timeline loses the codes', '{ searchError: ctx.searchError || searchError, xCodes: ctx.xCodes }', '{ searchError: ctx.searchError || searchError }'],
-  ['#411 cached handle ignored', '  if (!acct.handle && cached) {', '  if (false) {'],
-  ['#411 handle written every run', ' && acct.handle !== cached) {', ') {'],
+  ['#411 refused-search timeline loses the codes', '{ searchError, xCodes: ctx.xCodes }', '{ searchError }'],
+  ['#411 cached handle ignored', '  if (!acct.handle && cached && sessionId', '  if (false && sessionId'],
+  ['#411 handle written every run', '      !(cached && cached.handle === entry.handle && cached.user_id === entry.user_id)) {', '      true) {'],
+  // tcs-workflows#411 review fixes
+  ['#411 later feeds inherit the 403 text', "    const prefix = ctx.searchRefused\n      ? 'Search skipped: X refused it earlier in this run'\n      : (ctx.searchError || 'Search skipped');", "    const prefix = ctx.searchError || 'Search skipped';"],
+  ['#411 searchRefused never set', "        ctx.searchRefused = authStatus(e) || '401/403';\n", ''],
+  ['#411 cache used for any account', ' && sessionId && cached.user_id === sessionId) {', ') {'],
+  ['#411 cache used without a session id', 'cached && sessionId && cached.user_id === sessionId', 'cached && (!sessionId || cached.user_id === sessionId)'],
+  ['#411 old plain-text cache still trusted', '      cached = parseHandleCache(await handleStore.read());', "      const raw = await handleStore.read();\n      cached = parseHandleCache(raw) || (cleanHandle(raw) ? { handle: cleanHandle(raw), user_id: sessionId } : null);"],
+  ['#411 closed gate counted from any path', 'if (fromSearch && /closed gate/i', 'if (/closed gate/i'],
+  ['#411 default 500 shown as a status', 'const realStatus = status && !(Number(status) === 500 && !answered);', 'const realStatus = status;'],
+  ['#411 guest client without a timeout', 'return new Rettiwt({ timeout: ACCOUNT_CHECK_TIMEOUT_MS });', 'return new Rettiwt();'],
   ['#411 ok despite an own-lookup failure', "=== 'User' && !acct.own_error", "=== 'User'"],
 ];
 const dir = fs.mkdtempSync(path.join(process.cwd(), 'mut-'));
