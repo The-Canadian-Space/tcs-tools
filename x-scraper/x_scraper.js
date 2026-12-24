@@ -603,7 +603,9 @@ function withTimeout(op, ms, what) {
   const limit = new Promise((_, reject) => {
     const after = ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`;
     timer = setTimeout(() => reject(new Error(`${what} timed out after ${after}`)), ms);
-    if (timer.unref) timer.unref();
+    // Not unref'd (tcs-workflows#411, found by the deploy kit's test run on the VPS): an unref'd timer let Node 22 on
+    // Linux end the event loop while a call hung with no I/O handle open, so the timeout never fired. The finally()
+    // below clears the timer as soon as the call settles, so it never keeps the process alive longer than `ms`.
   });
   return Promise.race([Promise.resolve().then(op), limit]).finally(() => clearTimeout(timer));
 }
