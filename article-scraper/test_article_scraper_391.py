@@ -175,8 +175,8 @@ class SpaceQScrapeTests(unittest.TestCase):
         A.SPACEQ_PAYWALL_MODE = self._mode
 
     def test_the_default_is_the_teaser_as_for_spacenews(self):
-        # TODO(tcs-workflows#391): the project owner's decision, open on the ticket. Until then a paywalled SpaceQ
-        # story comes through as SpaceNews's do.
+        # The project owner's decision on tcs-workflows#391 (2026-12-22): a paywalled SpaceQ story comes through as
+        # SpaceNews's do, the free part opened by the marker.
         self.assertEqual(A.SPACEQ_PAYWALL_MODE, 'teaser')
 
     def test_teaser_mode_keeps_the_free_paragraphs_marked(self):
@@ -227,19 +227,23 @@ class SpaceQScrapeTests(unittest.TestCase):
         self.assertEqual(item['content'], '')
         self.assertIn('scrape_no_article', [e['event'] for e in events])
 
-    def test_a_body_from_the_scoped_pass_is_kept(self):
-        # Only the unscoped retry's whole page is a failure. A first-pass body on a page where the selector matched
-        # nothing (selector_matched_nothing, when bs4 can count) stays content, as for other sites.
+    def test_a_first_pass_whole_page_is_a_failure_too(self):
+        # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392): a first-pass body on a page where the selector matched nothing
+        # (selector_matched_nothing, when bs4 can count) is the whole page too, so it's a failure as well.
         item, events = _scrape(SQ_URL, _result(SQ_URL, BRIEFING_PAGE, FULL_ARTICLE))
-        self.assertTrue(item['has_content'])
-        self.assertNotIn('scrape_no_article', [e['event'] for e in events])
+        self.assertFalse(item['has_content'])
+        self.assertTrue(item['error'].startswith("No article body: SpaceQ's article element"))
+        self.assertEqual((item['scope'], item['scope_reason']), ('whole_page', 'selector_matched_nothing'))
+        self.assertIn('scrape_no_article', [e['event'] for e in events])
 
-    def test_another_sites_whole_page_is_still_content(self):
-        # Whether authors get any whole-page result is the project owner's decision, open on tcs-workflows#392;
-        # this rule is SpaceQ's.
+    def test_another_sites_whole_page_is_a_failure_too(self):
+        # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392): authors get no whole page from any site (the project owner,
+        # 2026-12-22). Other sites' error names the selector, the thing to fix.
         url = 'https://spaceflightnow.com/2026/12/01/a-story/'
         item, _ = _scrape(url, _result(url, '<p>Page.</p>', ''), _result(url, '<p>Page.</p>', 'Whole page text.'))
-        self.assertTrue(item['has_content'])
+        self.assertFalse(item['has_content'])
+        self.assertEqual(item['content'], '')
+        self.assertTrue(item['error'].startswith('No article body: the selector found nothing (unscoped_retry)'))
         self.assertEqual(item['scope'], 'whole_page')
 
 

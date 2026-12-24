@@ -161,6 +161,42 @@ class ErrorPageScrapeTests(unittest.TestCase):
         self.assertTrue(item['has_content'])
 
 
+class WholePageTests(unittest.TestCase):
+    """WHOLE_PAGE_FAIL_V1: authors get only the article, so a whole page from any site is a failure, not content."""
+    SFN = 'https://spaceflightnow.com/2026/12/01/a-made-up-story/'
+
+    def test_a_whole_page_with_no_error_wording_is_a_failure(self):
+        item, events, calls = _scrape(self.SFN, _result(self.SFN, '<p>x</p>', ''),
+                                      _result(self.SFN, '<p>x</p>', 'A menu.\n\n' + ARTICLE + '\n\nA footer.'))
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(item['has_content'])
+        self.assertEqual((item['content'], item['images'], item['word_count']), ('', [], 0))
+        self.assertEqual((item['scope'], item['scope_reason']), ('whole_page', 'unscoped_retry'))
+        self.assertTrue(item['error'].endswith('Fix the selector in SITE_CONFIG'))
+        self.assertEqual([e['event'] for e in events], ['scrape_recovered', 'scrape_whole_page', 'scrape_no_article'])
+
+    def test_the_error_fits_the_healthchecks_reason(self):
+        # The Healthcheck shows a failed scrape's error cut to 140 characters.
+        for url in (self.SFN, 'https://spaceq.ca/a-made-up-story/'):
+            item, _, _ = _scrape(url, _result(url, '<p>x</p>', ''), _result(url, '<p>x</p>', 'Whole page text.'))
+            self.assertLessEqual(len(item['error']), 140, item['error'])
+        item, _, _ = _scrape(SPN_URL, _result(SPN_URL, '<p>No entry-content here.</p>', 'Whole page text.'))
+        self.assertLessEqual(len(item['error']), 140, item['error'])
+
+    def test_an_error_page_keeps_its_own_reason(self):
+        item, events, _ = _scrape(NASA_URL, _result(NASA_URL, NASA_SCOPED_NOTHING, ''),
+                                  _result(NASA_URL, NASA_SCOPED_NOTHING, NASA_404_WHOLE_PAGE))
+        self.assertTrue(item['error'].startswith('Error page:'))
+        self.assertNotIn('scrape_no_article', [e['event'] for e in events])
+
+    def test_the_article_the_selector_found_is_kept(self):
+        page = '<div class="entry-content"><p>x</p></div>'
+        item, events, _ = _scrape(SPN_URL, _result(SPN_URL, page, ARTICLE))
+        self.assertTrue(item['has_content'])
+        self.assertEqual(item['scope'], 'article')
+        self.assertNotIn('scrape_no_article', [e['event'] for e in events])
+
+
 class ErrorPageReasonTests(unittest.TestCase):
     def test_nothing_for_an_ordinary_result(self):
         self.assertEqual(A._error_page_reason(None, ARTICLE), '')

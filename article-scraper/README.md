@@ -80,7 +80,9 @@ covering the 26 domains we currently ingest from. Each entry can specify:
 - `source` — the name written into each article's Source line, which the authors
   read
 - `selector` — CSS selector scoping content extraction (Crawl4AI's
-  `target_elements`)
+  `target_elements`). When it finds no article, the result is a failure with
+  `scope: whole_page`, never the whole page as content: the selector needs
+  fixing (tcs-workflows#392)
 - `strict_scope` — use Crawl4AI's `css_selector` instead: only the selected
   elements come back, plus four head tags (og:image, twitter:image,
   article:published_time, parsely-pub-date) for the thumbnail and the date

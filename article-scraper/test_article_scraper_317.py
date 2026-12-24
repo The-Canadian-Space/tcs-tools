@@ -182,7 +182,8 @@ class ScrapeOneTests(unittest.TestCase):
             self.assertEqual(kw['base_url'], AA_URL)
         self.assertNotIn('css_selector', fetches[1][1])
         self.assertEqual(item['scope'], 'whole_page')
-        self.assertEqual([e['event'] for e in events], ['scrape_recovered', 'scrape_whole_page'])
+        self.assertFalse(item['has_content'])   # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392)
+        self.assertEqual([e['event'] for e in events], ['scrape_recovered', 'scrape_whole_page', 'scrape_no_article'])
 
     def test_a_failed_plain_fetch_falls_back_to_the_browser(self):
         item, fetches, plains, events = self._scrape(AA_URL, ('', 'plain fetch: HTTP 403'), _result(_scoped(), AA_BODY))

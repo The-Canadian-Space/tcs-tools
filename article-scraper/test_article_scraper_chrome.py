@@ -46,6 +46,9 @@ NASA_BLOG_URL = 'https://www.nasa.gov/blogs/spacestation/2026/11/06/spacewalk-cl
 SCI_BLOG_URL = 'https://science.nasa.gov/blog/rubies-on-mars/'
 APOD_URL = 'https://science.nasa.gov/image-article/apod-2026-november-7-de-gerlache-kocher-massif/'
 SPO_URL = 'https://spacepolicyonline.com/news/whats-happening-in-space-policy-november-1-7-2026/'
+# The article element of SpaceQ, SpaceNews and SpacePolicyOnline (their selector). A test page holds one, or the
+# scrape is the whole page, which is a failure since WHOLE_PAGE_FAIL_V1 (tcs-workflows#392).
+ENTRY = '<div class="entry-content"><p>Text.</p></div>'
 
 
 def _result(url, html='', markdown='', images=None):
@@ -77,14 +80,14 @@ class SpaceQTests(unittest.TestCase):
 
     def test_logo_thumbnail_gives_way_to_the_first_picture(self):
         photo = 'https://spaceq.ca/wp-content/uploads/2026/11/mars-methane-detector.jpg'
-        html = '<meta property="og:image" content="https://spaceq.ca/wp-content/uploads/2020/01/SpaceQ-Logo-Square.png">'
+        html = '<meta property="og:image" content="https://spaceq.ca/wp-content/uploads/2020/01/SpaceQ-Logo-Square.png">' + ENTRY
         item = _scrape(SQ_URL, _result(SQ_URL, html=html, markdown='Article text.',
                                        images=[{'src': photo, 'alt': 'The detector', 'width': 800, 'height': 450}]))
         self.assertEqual(item['thumbnail'], photo)
         self.assertEqual(item['images'], [{'url': photo, 'alt': 'The detector'}])
 
     def test_logo_thumbnail_with_no_picture_is_dropped(self):
-        html = '<meta property="og:image" content="https://spaceq.ca/wp-content/uploads/2020/01/SpaceQ-Logo-Square.png">'
+        html = '<meta property="og:image" content="https://spaceq.ca/wp-content/uploads/2020/01/SpaceQ-Logo-Square.png">' + ENTRY
         item = _scrape(SQ_URL, _result(SQ_URL, html=html, markdown='Article text.'))
         self.assertEqual((item['thumbnail'], item['images']), ('', []))
 
@@ -170,7 +173,7 @@ class NasaImageTests(unittest.TestCase):
         self.assertEqual(item['thumbnail'], og)
 
     def test_no_og_image_fallback_on_other_sites(self):
-        html = '<meta property="og:image" content="https://spacepolicyonline.com/wp-content/uploads/2026/11/photo.jpg">'
+        html = '<meta property="og:image" content="https://spacepolicyonline.com/wp-content/uploads/2026/11/photo.jpg">' + ENTRY
         item = _scrape(SPO_URL, _result(SPO_URL, html=html, markdown='Policy text.'))
         self.assertEqual(item['images'], [])
 
@@ -343,7 +346,7 @@ class SpaceNewsTests(unittest.TestCase):
 
     def test_og_image_listed_when_the_list_is_empty(self):
         og = 'https://spacenews.com/wp-content/uploads/2026/11/gomspace-satellite.jpg'
-        item = _scrape(SPN_URL, _result(SPN_URL, html=f'<meta property="og:image" content="{og}">', markdown='Text.'))
+        item = _scrape(SPN_URL, _result(SPN_URL, html=f'<meta property="og:image" content="{og}">' + ENTRY, markdown='Text.'))
         self.assertEqual(item['images'], [{'url': og, 'alt': ''}])
         self.assertNotIn('press_release_by', item)
 
@@ -398,7 +401,7 @@ class SmallSourceImageTests(unittest.TestCase):
 
     def test_stoke_title_from_the_h1(self):
         html = ('<meta property="og:title" content="Stoke Space announces Nova Pathfinder Flight 1 manifest">'
-                '<h1>Stoke and Planet announce a multi-launch agreement</h1>')
+                '<h1>Stoke and Planet announce a multi-launch agreement</h1><div class="news-rich-text"><p>Release text.</p></div>')
         item = _scrape(STOKE_URL, _result(STOKE_URL, html=html, markdown='Release text.'), title='')
         self.assertEqual(item['title'], 'Stoke and Planet announce a multi-launch agreement')
 
@@ -526,7 +529,7 @@ class AxiomImageTests(unittest.TestCase):
 
     def test_other_sites_are_untouched(self):
         images = [{'url': AXM_GOLD, 'alt': ''}]
-        item = _scrape(SQ_URL, _result(SQ_URL, html=_axm_page(), markdown='Text.', images=[{'src': AXM_GOLD, 'alt': '', 'score': 5}]))
+        item = _scrape(SQ_URL, _result(SQ_URL, html=_axm_page() + ENTRY, markdown='Text.', images=[{'src': AXM_GOLD, 'alt': '', 'score': 5}]))
         self.assertEqual([i['url'] for i in item['images']], [AXM_GOLD])
 
 
@@ -566,7 +569,7 @@ class EsaVideoTests(unittest.TestCase):
         media = [{'src': ESA_POSTER, 'alt': '', 'score': 5}]
         item = _scrape(ESA_NEW_URL, _result(ESA_NEW_URL, html=_esa_page(), markdown='Text.', images=media))
         self.assertEqual([i['alt'] for i in item['images']], ['Magmatic gas release on Mars'])
-        item = _scrape(SQ_URL, _result(SQ_URL, html=_esa_page(), markdown='Text.', images=media))
+        item = _scrape(SQ_URL, _result(SQ_URL, html=_esa_page() + ENTRY, markdown='Text.', images=media))
         self.assertEqual([i['alt'] for i in item['images']], [''])
 
 

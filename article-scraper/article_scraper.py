@@ -1412,12 +1412,12 @@ PAYWALL_MARKER = "[PAYWALL_BLOCKED]"
 # SPACEQ_PAYWALL_V1 (tcs-workflows#391): from late 2026-11 SpaceQ's metered paywall cut some articles after two or three
 # paragraphs, under a "You've read all free articles for the month" prompt with discount codes, a "Register now" offer
 # and sign-in links. In a 2026-12 audit of the kept runs, 12 SpaceQ files held only that, each indexed as an article.
-# TODO(tcs-workflows#391): the project owner's decision, open on the ticket. What an author gets for a paywalled
-# SpaceQ story:
+# What an author gets for a paywalled SpaceQ story:
 #   "teaser": the free paragraphs, opened by PAYWALL_MARKER, as a paywalled SpaceNews stub comes through
 #             (has_content stays true, and the index entry says "paywalled": true);
 #   "drop":   nothing: the result is a failure (has_content false, with an error), so no article file is written.
-# Until then it's "teaser", what SpaceNews's stubs get today. The prompt itself never reaches the file either way.
+# The project owner chose "teaser" on 2026-12-22 (tcs-workflows#391), with a note to the author that only the free
+# part came through. The prompt itself never reaches the file either way.
 SPACEQ_PAYWALL_MODE = "teaser"
 
 # The prompt's lines, any of which starts it: the meter's heading, the "discount offers" line, a subscription's
@@ -2272,7 +2272,8 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     html = getattr(res, "html", "") or "" if res else ""
     content = get_content(res) if res else ""
     # SCRAPE_SCOPE_V1 (tcs-workflows#249): "article" when the site's selector found the article, "whole_page" when the
-    # body is the whole page. It goes into the result and the index entry, so the Healthcheck can flag it.
+    # body is the whole page. It goes into the result and the index entry, so the Healthcheck can flag it. A whole page
+    # is a failure since WHOLE_PAGE_FAIL_V1 (tcs-workflows#392), below.
     scope, scope_reason = "article", ""
 
     # ERROR_PAGE_V1 (tcs-workflows#392): no article, and the server says the page is missing. That page isn't
@@ -2341,15 +2342,24 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
         return _error_item(url, title, "Error page: " + why)
     if scope == "whole_page":
         _log_event({"event": "scrape_whole_page", "url": url, "reason": scope_reason})
-        # SPACEQ_NO_BODY_V1 (tcs-workflows#391): SpaceQ's subscriber-only pages (the "In Defence of Canada briefing")
-        # have no article in div.entry-content, so the whole page came back: the menus, an ad, the subscription prices
-        # and the sign-in form, with discount codes. Three in a 2026-12 audit, none with article text, each after the
-        # unscoped retry. A SpaceQ page whose scoped pass found no article is a failure, not content. (A body from the
-        # scoped pass itself is kept, as for other sites.)
-        if "spaceq.ca" in _host_for(url) and scope_reason == "unscoped_retry":
-            _log_event({"event": "scrape_no_article", "url": url, "reason": scope_reason})
-            return _error_item(url, title, "No article body: SpaceQ's article element was missing or empty "
-                                           "(a subscriber-only page?), so only the site around it came back")
+        # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392): authors get only the article, so a whole page is a failure
+        # (has_content false, no article file), never content. In a 2026-12 audit of every kept run (640 results), the
+        # 5 whole-page results held no article text: NASA's 404 page twice, and three of SpaceQ's subscriber-only
+        # briefings (SPACEQ_NO_BODY_V1, tcs-workflows#391: the menus, an ad, the subscription prices and the sign-in
+        # form, after the unscoped retry). A whole page from a real article means the site's selector broke, as
+        # Spaceflight Now's did from 2026-10-28 to 11-07 (SCRAPE_WARNINGS_V1): menus and footers around the story.
+        # The fix is the selector in SITE_CONFIG, so the error says so, and the item keeps its scope for the
+        # Healthcheck, whose row turns red with this error.
+        _log_event({"event": "scrape_no_article", "url": url, "reason": scope_reason})
+        if "spaceq.ca" in _host_for(url):
+            why = ("No article body: SpaceQ's article element was missing or empty (a subscriber-only page?), so only "
+                   "the site around it came back")
+        else:
+            why = ("No article body: the selector found nothing (%s); only the whole page came back. Fix the "
+                   "selector in SITE_CONFIG" % scope_reason)
+        item = _error_item(url, title, why)
+        item["scope"], item["scope_reason"] = scope, scope_reason
+        return item
 
     # Detect anti-bot challenge pages masquerading as content
     low = content.lower()
