@@ -597,10 +597,14 @@ class ScrapeOneTests(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_BS4, 'needs BeautifulSoup')
     def test_whole_page_when_the_selector_matches_nothing(self):
+        # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392): a whole page is a failure, and keeps its scope for the Healthcheck.
         html = '<html><body><div class="old-drupal"><p>Whole page.</p></div></body></html>'
         item, events, _ = self._scrape(MLS_URL, _result(MLS_URL, html=html, markdown='Header. Whole page. Footer.'))
         self.assertEqual((item['scope'], item['scope_reason']), ('whole_page', 'selector_matched_nothing'))
-        self.assertTrue(item['has_content'])
+        self.assertFalse(item['has_content'])
+        self.assertEqual(item['content'], '')
+        self.assertEqual(item['error'], 'No article body: the selector found nothing (selector_matched_nothing); only the '
+                                        'whole page came back. Fix the selector in SITE_CONFIG')
         self.assertEqual([e['reason'] for e in events if e['event'] == 'scrape_whole_page'], ['selector_matched_nothing'])
 
     def test_whole_page_after_the_unscoped_retry(self):
@@ -610,7 +614,8 @@ class ScrapeOneTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertNotIn('css_selector', calls[1])
         self.assertEqual((item['scope'], item['scope_reason']), ('whole_page', 'unscoped_retry'))
-        self.assertEqual([e['event'] for e in events], ['scrape_recovered', 'scrape_whole_page'])
+        self.assertFalse(item['has_content'])   # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392)
+        self.assertEqual([e['event'] for e in events], ['scrape_recovered', 'scrape_whole_page', 'scrape_no_article'])
 
     def test_strict_site_is_article_scope(self):
         item, events, _ = self._scrape(SFN_URL, _result(SFN_URL, html=SFN_PAGE, markdown='# Fixture headline\n\nText.'))
@@ -692,7 +697,8 @@ class MaritimeLaunchTitleTests(unittest.TestCase):
 
     def test_other_sites_keep_the_suffix(self):
         url = 'https://spaceq.ca/maritime-launch-names-a-coo/'
-        html = '<html><head>' + MLS_OG_286 + '</head><body><main><article><p>Text.</p></article></main></body></html>'
+        html = ('<html><head>' + MLS_OG_286 + '</head><body><main><article><div class="entry-content"><p>Text.</p></div>'
+                '</article></main></body></html>')
         item, _, _ = self._scrape(url, _result(url, html=html, markdown='Text.'), title='')
         self.assertEqual(item['title'], MLS_HEADLINE_273 + ' | Maritime Launch Services')
 
@@ -732,6 +738,7 @@ class ArticlePicturesTests(unittest.TestCase):
         html = '<html><body><div class="old-drupal"><p>Whole page.</p></div></body></html>'
         item, _, _ = self._scrape(MLS_URL, _result(MLS_URL, html=html, markdown='Header. Whole page. Footer.'))
         self.assertEqual(item['scope'], 'whole_page')
+        self.assertFalse(item['has_content'])   # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392)
         self.assertNotIn('article_pictures', item)
 
     @unittest.skipUnless(HAVE_BS4, 'needs BeautifulSoup')

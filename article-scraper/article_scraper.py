@@ -28,7 +28,8 @@ Each article record has shape:
     {
       "index", "title", "url", "date", "thumbnail", "images",
       "source", "word_count", "character_count",
-      "has_content", "error" (optional), "unknown_site" (optional)
+      "has_content", "error" (optional), "unknown_site" (optional),
+      "paywalled" (optional: true when the body is a paywalled stub opened by PAYWALL_MARKER)
     }
 Plus "content" in INLINE mode. In FILE mode, content lives in article-N.md.
 
@@ -232,6 +233,13 @@ SITE_CONFIG = {
         # article came back in 7s with full content, vs 44s on a lucky
         # networkidle run and 121s (primary + fallback timeout) on a bad one.
         "wait": 3.0,
+        # NSF_IMAGE_SCOPE_V1 (tcs-workflows#393): NSF's own shop, forum and holiday banners sit outside the article and
+        # reached the image list: 35 times in 28 of 41 NSF files in a 2026-12 audit, every image there that was
+        # neither in the body nor the page's og:image. The list keeps the pictures inside any element the selector
+        # matches (as target_elements reads them), plus the og:image, the hero above the body.
+        "image_scope": "div.inner-post-entry, div.entry-content",
+        "image_scope_every": True,
+        "image_scope_hero": True,
     },
     "spaceflightnow.com": {
         "source": "Spaceflight Now",
@@ -1130,6 +1138,43 @@ def _images_in_scope(images: list, html: str, selector: str, url: str = "") -> l
     return kept
 
 
+def _images_in_article(images: list, html: str, selector: str, url: str = "", keep_hero: bool = False) -> list:
+    """NSF_IMAGE_SCOPE_V1 (tcs-workflows#393): IMAGE_SCOPE_V1 for a site with "image_scope_every": keep the pictures
+    inside ANY element the selector matches, as target_elements reads the body, matched by _image_key (so a size
+    variant counts), and with "image_scope_hero" the page's og:image too. With no bs4, or when the selector matches
+    nothing, the list is left as it is."""
+    if not images or not html or not selector:
+        return images
+    try:
+        from bs4 import BeautifulSoup
+        try:
+            soup = BeautifulSoup(html, "lxml")
+        except Exception:
+            soup = BeautifulSoup(html, "html.parser")
+        scopes = soup.select(selector)
+    except Exception:
+        return images
+    if not scopes:
+        _log_event({"event": "image_scope_unmatched", "url": url, "selector": selector})
+        return images
+    keys = set()
+    for el in scopes:
+        for tag in el.find_all(["img", "source"]):
+            for a in ("src", "data-src", "data-lazy-src", "data-orig-file"):
+                v = tag.get(a) or ""
+                if v and not v.startswith("data:"):
+                    keys.add(_image_key(v))
+            for a in ("srcset", "data-srcset"):
+                keys.update(_image_key(p.strip().split()[0]) for p in (tag.get(a) or "").split(",") if p.strip())
+    if keep_hero:
+        hero = extract_og_image(html)
+        if hero:
+            keys.add(_image_key(hero))
+    keys.discard("")
+    return [img for img in images
+            if _image_key((img.get("url", "") if isinstance(img, dict) else str(img)) or "") in keys]
+
+
 def _widest_srcset_url(value: str) -> str:
     """PLANETARY_SRCSET_V1 (tcs-workflows#244): the widest candidate of a srcset value ('url 200w, url 1200w'), or the
     densest ('url 1x, url 2x'). A lazy-load placeholder (data:) never wins. Candidates are split at the comma after a
@@ -1269,8 +1314,11 @@ def collect_images(result, body: str = "", seen_alts: dict = None) -> list:
     if seen_alts is not None:
         seen_alts.update({best[c][0]: best[c][3] for c in ordered})
     html = getattr(result, "html", "") or ""
-    image_scope = config_for(base_url).get("image_scope")
-    if image_scope:
+    site = config_for(base_url)
+    image_scope = site.get("image_scope")
+    if image_scope and site.get("image_scope_every"):
+        out = _images_in_article(out, html, image_scope, base_url, keep_hero=bool(site.get("image_scope_hero")))
+    elif image_scope:
         out = _images_in_scope(out, html, image_scope, base_url)
     if any(not i["alt"] for i in out):
         page_caps, body_caps = _html_captions(html), _body_captions(body)
@@ -1353,6 +1401,169 @@ async def _fetch_with_retry(
     return res, err, attempts_made
 
 
+# ============================================================
+# Paywalls
+# ============================================================
+# A paywalled page's free part comes through opened by this marker, so it can't pass for a whole article: SpaceNews's
+# stubs since 2026-06, and SpaceQ's since tcs-workflows#391. The marker is the body's first line in the article file,
+# and the index entry says "paywalled": true, because the Healthcheck reads the index, not the file.
+PAYWALL_MARKER = "[PAYWALL_BLOCKED]"
+
+# SPACEQ_PAYWALL_V1 (tcs-workflows#391): from late 2026-11 SpaceQ's metered paywall cut some articles after two or three
+# paragraphs, under a "You've read all free articles for the month" prompt with discount codes, a "Register now" offer
+# and sign-in links. In a 2026-12 audit of the kept runs, 12 SpaceQ files held only that, each indexed as an article.
+# What an author gets for a paywalled SpaceQ story:
+#   "teaser": the free paragraphs, opened by PAYWALL_MARKER, as a paywalled SpaceNews stub comes through
+#             (has_content stays true, and the index entry says "paywalled": true);
+#   "drop":   nothing: the result is a failure (has_content false, with an error), so no article file is written.
+# The project owner chose "teaser" on 2026-12-22 (tcs-workflows#391), with a note to the author that only the free
+# part came through. The prompt itself never reaches the file either way.
+SPACEQ_PAYWALL_MODE = "teaser"
+
+# The prompt's lines, any of which starts it: the meter's heading, the "discount offers" line, a subscription's
+# "Use code" line, the "Register now" offer, and links to SpaceQ's sign-up and sign-in dialogs. None of them was in a
+# whole SpaceQ article in the audited runs.
+_SPACEQ_PROMPT_LINE = re.compile(
+    r"^(?:#{1,6}[ \t]*)?You[\u2019']ve read all\b[^\n]{0,40}\bfree articles?\b"
+    r"|^[ \t]*(?:\*\*)?(?:[A-Z][a-z]+[ \t]+)?[Dd]iscount [Oo]ffers?:?(?:\*\*)?[ \t]*$"
+    r"|^[ \t]*\*\*[^*\n]{0,40}\bsubscription:?\*\*:?[ \t]*Use code\b"
+    r"|^[ \t]*Register now and get\b"
+    r"|^[^\n]*\]\(https?://(?:www\.)?spaceq\.ca/[^)\s]*#(?:register|signin)_modal\)",
+    re.MULTILINE)
+_SPACEQ_METER = re.compile(r"You[\u2019']ve read all\b[^\n]{0,40}\bfree articles?\b", re.IGNORECASE)
+# Without the meter's heading, a page that ends in the prompt is still a cut-off article when the text before the prompt
+# is this short (SpaceNews's stub rule uses the same size). The cut-off articles held 694 to 1,287 characters.
+SPACEQ_PAYWALL_MAX_CHARS = 2500
+
+
+def _spaceq_paywall(text: str):
+    """SPACEQ_PAYWALL_V1 (tcs-workflows#391): (the text without SpaceQ's paywall prompt, whether it's a cut-off
+    article). The prompt takes the place of the rest of the article, so everything from its first line goes, with the
+    rules and blank lines above it, and one heading line right above it (the prompt's own, if its wording changes)."""
+    m = _SPACEQ_PROMPT_LINE.search(text or "")
+    if not m:
+        return text, False
+    tail = r"(?:\n[ \t]*(?:\* \* \*)?[ \t]*)*"
+    kept = re.sub(tail + r"(?:\n[ \t]*#{1,6}[ \t][^\n]*)?" + tail + r"\Z", "", "\n" + text[: m.start()].rstrip())
+    kept = kept.lstrip("\n")
+    cut_off = bool(_SPACEQ_METER.search(text[m.start():])) or len(kept) < SPACEQ_PAYWALL_MAX_CHARS
+    return kept, cut_off
+
+
+# ERROR_PAGE_V1 (tcs-workflows#392): on 2026-12-12 a NASA story's URL gave NASA's "page not found" page ("The cosmic
+# object you were looking for has disappeared beyond the event horizon."). The scoped pass found no article, the
+# unscoped retry took the whole page, and an author got about 27,000 characters of NASA's menus, and pictures from
+# other stories, as the article. An error page is a failure (has_content false), never content:
+# - by its HTTP status (404, 410) where Crawl4AI reports one, when the site's selector found no article (the scoped pass
+#   was empty, or the body is the whole page). A body the selector found is kept whatever the status says;
+# - by its text, read only where an error page could be: a whole-page result, or a short body (WordPress themes put
+#   their "can't be found" text in the article's own element). A long article that quotes such a phrase keeps its text.
+_ERROR_PAGE_STATUS = {404: "HTTP 404, page not found", 410: "HTTP 410, page gone"}
+_ERROR_PAGE_TEXT = re.compile(
+    r"\byou were looking for has disappeared beyond the event horizon\b"   # NASA's 404 page
+    r"|\b(?:that|this) page can[\u2019']t be found\b|\bnothing was found at this location\b"   # WordPress themes
+    r"|^#{1,3}[ \t]*(?:error[ \t]*)?404(?:[ \t]*error)?"
+    r"(?:[ \t]*[-:\u2013\u2014|][ \t]*(?:page[ \t]+)?not[ \t]+found)?[ \t.!]*$"   # a heading that is only "404"
+    r"|^#{1,3}[ \t]*(?:oops[!.,]?[ \t]*)?(?:page|article|post|story)[ \t]+not[ \t]+found[ \t.!]*$"
+    r"|\b(?:the|this) page you(?:[\u2019']re| are| were)? (?:looking for|requested) (?:could not be found|"
+    r"cannot be found|can[\u2019']t be found|was not found|wasn[\u2019']t found|does not exist|doesn[\u2019']t exist|"
+    r"no longer exists)",
+    re.IGNORECASE | re.MULTILINE)
+ERROR_PAGE_TEXT_MAX_CHARS = 3000
+
+
+def _error_page_reason(status, content: str = "", whole_page: bool = False) -> str:
+    """ERROR_PAGE_V1 (tcs-workflows#392): why this result is an error page, or "" when it isn't one. content is the body
+    the result gave ("" when the scoped pass found none); whole_page says it's the whole page."""
+    if status in _ERROR_PAGE_STATUS and (whole_page or not content):
+        return _ERROR_PAGE_STATUS[status]
+    if content and (whole_page or len(content) < ERROR_PAGE_TEXT_MAX_CHARS):
+        m = _ERROR_PAGE_TEXT.search(content)
+        if m:
+            return "the page says it wasn't found (\"" + " ".join(m.group(0).split())[:80] + "\")"
+    return ""
+
+
+# NSF_PROMOS_V1 (tcs-workflows#393): NSF's own promo pictures change with each campaign (shop-nsf-mission-holidays-600,
+# website_banner_holidays, forum_holidays-1920x410, desktop_shop_BFCM, Starship_Flight_16_Patch_v2_Forum_Banner, in
+# 2026-11 and 12), so they're known by the words in the file name, by a banner's shape (a size in the name at least
+# four times as wide as tall: 1920x410), or by the "Shop NSF" alt. For the ones inside the article, which the image
+# scope keeps (one reached a body in 2026-11), and for a crawl without bs4. No article photo in the audited runs matched.
+_NSF_PROMO_WORD = re.compile(r"(?:^|[_\-.])(?:shop|banner|forum|bfcm)(?=[_\-.]|$)", re.IGNORECASE)
+_SIZE_IN_NAME = re.compile(r"[_-](\d{3,4})x(\d{2,4})(?=[_\-.])")
+
+
+def _nsf_promo(url: str, alt: str = "") -> bool:
+    name = re.sub(r"[?#].*$", "", url or "").rsplit("/", 1)[-1]
+    if _NSF_PROMO_WORD.search(name):
+        return True
+    if any(int(h) and int(w) >= 4 * int(h) for w, h in _SIZE_IN_NAME.findall(name)):
+        return True
+    return (alt or "").strip().lower().startswith("shop nsf")
+
+
+# SPN_SPONSOR_V1 (tcs-workflows#393): a SpaceNews podcast episode's page (Space Minds) ends with its sponsor's block: a
+# bold "This episode is sponsored by X" or "Sponsored by" line, the sponsor's logo, and its ad copy. In a 2026-12 audit
+# the logo was the only picture on three such pages, and the copy was in the body. The block starts at that line, after
+# the episode's own description ("In this episode ..."); a page without one isn't an episode, and keeps its text.
+_SPN_SPONSOR = re.compile(r"\n[ \t]*\*\*[ \t]*(?:This (?:episode|podcast) is sponsored by|Sponsored by)\b[^\n]*",
+                          re.IGNORECASE)
+
+
+def _spn_sponsor_start(text: str) -> int:
+    """Where a SpaceNews episode's sponsor block starts in the body, or -1."""
+    m = _SPN_SPONSOR.search(text or "")
+    if not m or not re.search(r"\bIn this episode\b", text[: m.start()], re.IGNORECASE):
+        return -1
+    return m.start()
+
+
+# NASA_GALLERY_V1 (tcs-workflows#394): a NASA gallery is a looping slider. Its markdown holds every slide, the slider's
+# copies of them, and the pager: each slide is a picture, a "Start" line, an "End" line and its caption, so a 5-picture
+# gallery came through as 11 slides and "  * 1" to "  * 5" (57 Start lines on one page in a 2026-11 run). A slide is kept
+# the first time its picture and caption appear; the Start and End lines and the pager after the gallery go. Pictures
+# that share a caption stay apart (a hot-fire gallery had three photos with one caption).
+_SLIDE_PICTURE = re.compile(r"^[ \t]*\[?[ \t]*!\[[^\]\n]*\]\(([^)\s]+)[^)\n]*\)(?:[ \t]*\]\([^)\n]*\))?[ \t]*$")
+_PAGER_LINE = re.compile(r"^[ \t]*[*-][ \t]+\d{1,2}[ \t]*$")
+
+
+def _nasa_gallery_once(text: str) -> str:
+    lines = (text or "").split("\n")
+
+    def slide_at(i):
+        return (i + 2 < len(lines) and lines[i + 1].strip() == "Start" and lines[i + 2].strip() == "End"
+                and _SLIDE_PICTURE.match(lines[i]) is not None)
+
+    if not any(slide_at(i) for i in range(len(lines))):
+        return text
+    out, seen, i = [], set(), 0
+    while i < len(lines):
+        if not slide_at(i):
+            out.append(lines[i])
+            i += 1
+            continue
+        while i < len(lines) and slide_at(i):
+            j = i + 3
+            while j < len(lines) and lines[j].strip() and not slide_at(j) and not _PAGER_LINE.match(lines[j]):
+                j += 1
+            key = (_image_key(_SLIDE_PICTURE.match(lines[i]).group(1)), " ".join(" ".join(lines[i + 3:j]).split()))
+            if key not in seen:
+                seen.add(key)
+                out.append(lines[i])
+                out.extend(lines[i + 3:j])
+            i = j
+        while i < len(lines) and _PAGER_LINE.match(lines[i]):
+            i += 1
+    return "\n".join(out)
+
+
+# NASA_VIDEO_PLAYER_V1 (tcs-workflows#394): a NASA Science video's Video.js player came through as text, from its
+# "To view this video please enable JavaScript" line (or "Video Player is loading.") through its caption-settings dialog
+# to "End of dialog window.". The span is cut when both ends are there, at most 6,000 characters apart.
+_VIDEO_PLAYER = re.compile(r"^[ \t]*(?:To view this video please enable JavaScript|Video Player is loading\.)[^\n]*\n"
+                           r"[\s\S]{0,6000}?^[ \t]*End of dialog window\.[ \t]*(?:\n|\Z)", re.MULTILINE)
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -1400,6 +1611,10 @@ def _site_post_process(url: str, content: str) -> str:
         m = re.search(r"\n+Media Contacts?:", out)
         if m:
             out = out[: m.start()].rstrip()
+        # SPN_SPONSOR_V1 (tcs-workflows#393): the episode's sponsor block, to the end.
+        cut = _spn_sponsor_start(out)
+        if cut >= 0:
+            out = out[:cut].rstrip()
 
         # (4) Paywall detection. SpaceNews paywalled articles show:
         #       ### To continue reading this article:
@@ -1423,7 +1638,7 @@ def _site_post_process(url: str, content: str) -> str:
             "subscribe for full access",
         ]
         if len(out) < 2500 and any(m in plain_low for m in paywall_markers):
-            out = "[PAYWALL_BLOCKED]\n\n" + out
+            out = PAYWALL_MARKER + "\n\n" + out
 
     # ---- europeanspaceflight.com ----
     if "europeanspaceflight.com" in host:
@@ -1436,6 +1651,9 @@ def _site_post_process(url: str, content: str) -> str:
 
     # ---- nasa.gov / science.nasa.gov ----
     if host.endswith("nasa.gov"):
+        # NASA_GALLERY_V1 and NASA_VIDEO_PLAYER_V1 (tcs-workflows#394): each gallery slide once, and no player text.
+        out = _nasa_gallery_once(out)
+        out = _VIDEO_PLAYER.sub("", out)
         # Media Contact blocks at article end. Patterns:
         #   **Media Contact**
         #   **Media Contacts**
@@ -1537,6 +1755,9 @@ def _site_post_process(url: str, content: str) -> str:
         out = re.sub(r"(?m)^#{3,4} See Also[ \t]*\n(?:[ \t]*\*[ \t]+\[[^\n]*(?:\n|\Z))+", "", out)
         out = re.sub(r"(?m)^(?:\*\*|_)[ \t]*\n", "", out)
         out = re.sub(r"(?m)^Discover more[ \t]*\n(?:[A-Z][A-Za-z]*(?: [A-Za-z]+){0,4}[ \t]*\n){1,5}", "", out)
+        # NSF_PROMOS_V1 (tcs-workflows#393): a campaign banner in the body, linked or not.
+        out = re.sub(r"(?:\[[ \t]*)?!\[([^\]\n]*)\]\(([^)\s]+)[^)\n]*\)(?:[ \t]*\]\([^)\n]*\))?[ \t]*\n?",
+                     lambda m: "" if _nsf_promo(m.group(2), m.group(1)) else m.group(0), out)
         # NASASF_TAGS_V1 (2026-07-05 audit): trailing tag-link chain at article
         # end — pattern is 2+ consecutive [tag](url) links pointing at
         # /tag/... paths, no spaces between. Editorial nav, not content.
@@ -1600,6 +1821,10 @@ def _site_post_process(url: str, content: str) -> str:
     # excluded on the primary crawl; this covers the fallback crawl, which has no exclude.
     if "spaceq.ca" in host:
         out = re.sub(r"\n+###\s+_Related_\s*\Z", "", out).rstrip()
+        # SPACEQ_PAYWALL_V1 (tcs-workflows#391): the paywall prompt goes, and a cut-off article opens with the marker.
+        out, cut_off = _spaceq_paywall(out)
+        if cut_off:
+            out = PAYWALL_MARKER + "\n\n" + out
 
     # ---- spacescout.info ----
     if "spacescout.info" in host:
@@ -1859,6 +2084,9 @@ def _filter_cruft_images(url: str, images: list, seen_alts: dict = None) -> list
                 continue
             if any(m in alt for m in cruft_alt_markers):
                 continue
+            # NSF_PROMOS_V1 (tcs-workflows#393): the campaign banners, by name, shape or alt.
+            if _nsf_promo(u, alt) or (isinstance(img, dict) and _nsf_promo(u, img.get("alt", ""))):
+                continue
             filtered.append(img)
         return filtered
     if "spaceq.ca" in host:
@@ -1936,6 +2164,20 @@ def _drop_teaser_images(url: str, raw_markdown: str, images: list) -> list:
     if not teaser:
         return images
     return [i for i in images if re.sub(r"\?.*$", "", (i.get("url", "") if isinstance(i, dict) else str(i)) or "") not in teaser]
+
+
+def _drop_sponsor_images(url: str, raw_markdown: str, images: list) -> list:
+    """SPN_SPONSOR_V1 (tcs-workflows#393): the pictures in a SpaceNews episode's sponsor block (its logo) leave the image
+    list. The block is read in the raw markdown, before _site_post_process cuts it. With the list empty, SpaceNews's
+    og:image (the episode's own picture) is listed instead (NASA_OG_IMAGE_V1, spn-3)."""
+    if _host_for(url) != "spacenews.com" or not raw_markdown:
+        return images
+    start = _spn_sponsor_start(raw_markdown)
+    if start < 0:
+        return images
+    keys = {_image_key(u) for u in re.findall(r"!\[[^\]\n]*\]\(([^)\s]+)", raw_markdown[start:])}
+    keys.discard("")
+    return [i for i in images if _image_key((i.get("url", "") if isinstance(i, dict) else str(i)) or "") not in keys]
 
 
 def _selector_match_count(html: str, selector: str):
@@ -2030,8 +2272,16 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     html = getattr(res, "html", "") or "" if res else ""
     content = get_content(res) if res else ""
     # SCRAPE_SCOPE_V1 (tcs-workflows#249): "article" when the site's selector found the article, "whole_page" when the
-    # body is the whole page. It goes into the result and the index entry, so the Healthcheck can flag it.
+    # body is the whole page. It goes into the result and the index entry, so the Healthcheck can flag it. A whole page
+    # is a failure since WHOLE_PAGE_FAIL_V1 (tcs-workflows#392), below.
     scope, scope_reason = "article", ""
+
+    # ERROR_PAGE_V1 (tcs-workflows#392): no article, and the server says the page is missing. That page isn't
+    # mis-scoped, so the whole-page retry below is skipped.
+    why = _error_page_reason(getattr(res, "status_code", None), content) if res is not None and not content else ""
+    if why:
+        _log_event({"event": "scrape_error_page", "url": url, "reason": why, "phase": "primary"})
+        return _error_item(url, title, "Error page: " + why)
 
     # If scoped extraction yielded nothing, retry without target_elements
     # (lets Crawl4AI's default pruning filter try the full page)
@@ -2085,8 +2335,31 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
         matched = _selector_match_count(html, site["selector"])
         if matched == 0:
             scope, scope_reason = "whole_page", "selector_matched_nothing"
+    # ERROR_PAGE_V1 (tcs-workflows#392): the result that gave the body, by its status and its text.
+    why = _error_page_reason(getattr(res, "status_code", None), content, whole_page=scope == "whole_page")
+    if why:
+        _log_event({"event": "scrape_error_page", "url": url, "reason": why, "scope": scope})
+        return _error_item(url, title, "Error page: " + why)
     if scope == "whole_page":
         _log_event({"event": "scrape_whole_page", "url": url, "reason": scope_reason})
+        # WHOLE_PAGE_FAIL_V1 (tcs-workflows#392): authors get only the article, so a whole page is a failure
+        # (has_content false, no article file), never content. In a 2026-12 audit of every kept run (640 results), the
+        # 5 whole-page results held no article text: NASA's 404 page twice, and three of SpaceQ's subscriber-only
+        # briefings (SPACEQ_NO_BODY_V1, tcs-workflows#391: the menus, an ad, the subscription prices and the sign-in
+        # form, after the unscoped retry). A whole page from a real article means the site's selector broke, as
+        # Spaceflight Now's did from 2026-10-28 to 11-07 (SCRAPE_WARNINGS_V1): menus and footers around the story.
+        # The fix is the selector in SITE_CONFIG, so the error says so, and the item keeps its scope for the
+        # Healthcheck, whose row turns red with this error.
+        _log_event({"event": "scrape_no_article", "url": url, "reason": scope_reason})
+        if "spaceq.ca" in _host_for(url):
+            why = ("No article body: SpaceQ's article element was missing or empty (a subscriber-only page?), so only "
+                   "the site around it came back")
+        else:
+            why = ("No article body: the selector found nothing (%s); only the whole page came back. Fix the "
+                   "selector in SITE_CONFIG" % scope_reason)
+        item = _error_item(url, title, why)
+        item["scope"], item["scope_reason"] = scope, scope_reason
+        return item
 
     # Detect anti-bot challenge pages masquerading as content
     low = content.lower()
@@ -2147,6 +2420,16 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     raw_content = content   # the NASA teaser filter reads the footer that the cleanup cuts
     content = _site_post_process(url, content)
 
+    # PAYWALL_MARKER (tcs-workflows#391): the cleanup marked a paywalled stub. SpaceQ's follows SPACEQ_PAYWALL_MODE; a
+    # stub with no free text at all is a failure either way.
+    paywalled = content.startswith(PAYWALL_MARKER)
+    if paywalled and "spaceq.ca" in _host_for(url):
+        _log_event({"event": "scrape_paywalled", "url": url, "mode": SPACEQ_PAYWALL_MODE})
+        if SPACEQ_PAYWALL_MODE == "drop" or not content[len(PAYWALL_MARKER):].strip():
+            item = _error_item(url, title, "Paywalled: SpaceQ showed its free-article limit, not the whole article")
+            item["paywalled"] = True
+            return item
+
     # STOKE_H1_TITLE_V1 (tcs-workflows#244): Stoke's og:title and <title> can carry another story's headline; its h1 is right.
     page_title = (extract_h1_title(html) if "stokespace.com" in url.lower() else "") or extract_og_title(html) or extract_h1_title(html)
     final_title = title or page_title or ""
@@ -2170,6 +2453,7 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     seen_alts = {}   # IMAGE_OWN_ALT_V1: the old alt text, for the junk filters only
     images = _filter_cruft_images(url, _drop_teaser_images(url, raw_content, collect_images(res, content, seen_alts)),
                                   seen_alts)
+    images = _drop_sponsor_images(url, raw_content, images)   # SPN_SPONSOR_V1 (tcs-workflows#393)
     if _host_for(url) == "axiomspace.com":
         images = _axiom_images(images, html)
     if _host_for(url).endswith("esa.int"):
@@ -2210,6 +2494,8 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
         item["article_pictures"] = pictures   # ARTICLE_PICTURES_V1
     if scope_reason:
         item["scope_reason"] = scope_reason
+    if paywalled:
+        item["paywalled"] = True   # PAYWALL_MARKER (tcs-workflows#391): for the Healthcheck, which reads the index
     press_release_by = _press_release_by(url, html)
     if press_release_by:
         item["press_release_by"] = press_release_by

@@ -80,7 +80,9 @@ covering the 26 domains we currently ingest from. Each entry can specify:
 - `source` — the name written into each article's Source line, which the authors
   read
 - `selector` — CSS selector scoping content extraction (Crawl4AI's
-  `target_elements`)
+  `target_elements`). When it finds no article, the result is a failure with
+  `scope: whole_page`, never the whole page as content: the selector needs
+  fixing (tcs-workflows#392)
 - `strict_scope` — use Crawl4AI's `css_selector` instead: only the selected
   elements come back, plus four head tags (og:image, twitter:image,
   article:published_time, parsely-pub-date) for the thumbnail and the date
@@ -88,6 +90,11 @@ covering the 26 domains we currently ingest from. Each entry can specify:
   `<h1>` is outside the selector (Aerospace America)
 - `exclude` — CSS selector for parts to drop (Crawl4AI's `excluded_selector`)
 - `image_scope` — only pictures inside this element are kept
+- `image_scope_every` — with `image_scope`, pictures inside any element it
+  matches are kept, not just the first (NASASpaceFlight, whose shop and forum
+  banners sit outside the article)
+- `image_scope_hero` — with `image_scope_every`, the page's og:image is kept
+  too: the hero picture above the article body
 - `wait` — extra seconds before extraction (JS-heavy sites)
 - `networkidle` — wait for network-idle before extraction
 - `keep_overlays` — disable Crawl4AI's overlay-removal step (breaks Ars, ESA,
