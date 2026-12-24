@@ -1450,6 +1450,32 @@ def _spaceq_paywall(text: str):
     return kept, cut_off
 
 
+# SPN_PAYWALL_PROMPT_V1 (tcs-workflows#405): a paywalled SpaceNews stub was flagged (PAYWALL_MARKER), but SpaceNews's
+# prompt under its free paragraphs reached the author: "### To continue reading this article:", "Register for a
+# SpaceNews.com account or [sign in] to your existing account.", what an account gives, "Or get unlimited access to
+# this and every article on SpaceNews.com..." and a yearly price with "Subscribe now". As with SpaceQ's prompt, it
+# takes the place of the rest of the article, so everything from its first line goes. Any of these lines starts it, in
+# case the heading's wording changes. The cut is made only on a page the paywall check flags, and that check reads the
+# text before the cut, so the flag is the same as before. No SpaceNews file in the kept runs held any of these lines.
+_SPN_PROMPT_LINE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?To continue reading this article\b"
+    r"|^[ \t]*(?:\*\*)?Register for a SpaceNews\.com account\b"
+    r"|^[ \t]*(?:\*\*)?Or get unlimited access to this and every article\b",
+    re.MULTILINE | re.IGNORECASE)
+
+
+def _spn_paywall_prompt(text: str) -> str:
+    """SPN_PAYWALL_PROMPT_V1 (tcs-workflows#405): the text without SpaceNews's paywall prompt. Everything from its first
+    line goes, with the rules and blank lines above it, and one heading line right above it (the prompt's own, if its
+    wording changes), as for SpaceQ's (SPACEQ_PAYWALL_V1)."""
+    m = _SPN_PROMPT_LINE.search(text or "")
+    if not m:
+        return text
+    tail = r"(?:\n[ \t]*(?:\* \* \*)?[ \t]*)*"
+    kept = re.sub(tail + r"(?:\n[ \t]*#{1,6}[ \t][^\n]*)?" + tail + r"\Z", "", "\n" + text[: m.start()].rstrip())
+    return kept.lstrip("\n")
+
+
 # ERROR_PAGE_V1 (tcs-workflows#392): on 2026-12-12 a NASA story's URL gave NASA's "page not found" page ("The cosmic
 # object you were looking for has disappeared beyond the event horizon."). The scoped pass found no article, the
 # unscoped retry took the whole page, and an author got about 27,000 characters of NASA's menus, and pictures from
@@ -1637,8 +1663,10 @@ def _site_post_process(url: str, content: str) -> str:
             "subscribe to read",
             "subscribe for full access",
         ]
+        # SPN_PAYWALL_PROMPT_V1 (tcs-workflows#405): the check reads the text with the prompt still in it, and a
+        # flagged stub then loses the prompt, keeping its free paragraphs under the marker.
         if len(out) < 2500 and any(m in plain_low for m in paywall_markers):
-            out = PAYWALL_MARKER + "\n\n" + out
+            out = PAYWALL_MARKER + "\n\n" + _spn_paywall_prompt(out)
 
     # ---- europeanspaceflight.com ----
     if "europeanspaceflight.com" in host:
@@ -2429,6 +2457,12 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
             item = _error_item(url, title, "Paywalled: SpaceQ showed its free-article limit, not the whole article")
             item["paywalled"] = True
             return item
+    # SPN_PAYWALL_PROMPT_V1 (tcs-workflows#405): with its prompt cut, a SpaceNews stub with no free paragraphs is only
+    # the marker, so it's a failure as SpaceQ's is.
+    if paywalled and not content[len(PAYWALL_MARKER):].strip():
+        item = _error_item(url, title, "Paywalled: the page showed only its sign-in prompt, no free paragraphs")
+        item["paywalled"] = True
+        return item
 
     # STOKE_H1_TITLE_V1 (tcs-workflows#244): Stoke's og:title and <title> can carry another story's headline; its h1 is right.
     page_title = (extract_h1_title(html) if "stokespace.com" in url.lower() else "") or extract_og_title(html) or extract_h1_title(html)
