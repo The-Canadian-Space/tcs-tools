@@ -243,5 +243,104 @@ class SubstackSelectionTests(unittest.TestCase):
         self.assertIn('episode-cover', kept[0])
 
 
+QUOTE = 'Until now, a company working at this made-up scale would have had to go abroad to countries with older space programs.'
+
+
+class BetaKitPullQuoteTests(unittest.TestCase):
+    def _md(self, quote_block, para):
+        return ('Example Labs has opened a made-up lab.\n\n' + quote_block + '\n\n' + para + '\n\nThe lab will employ twelve people.')
+
+    def test_a_pull_quote_that_repeats_goes(self):
+        block = '> \u201c' + QUOTE + '\u201d\n>\n> A Made-Up Person,  \n> Example Labs'
+        para = '\u201c' + QUOTE[:-1] + ',\u201d the CEO told the outlet over email. \u201cBuilding it here keeps it here.\u201d'
+        out = A._site_post_process(BK_URL, self._md(block, para))
+        self.assertNotIn('A Made-Up Person', out)
+        self.assertEqual(out.count('older space programs'), 1)
+        self.assertIn('the CEO told the outlet', out)
+        self.assertIn('twelve people', out)
+
+    def test_a_quote_on_one_line_with_its_cite(self):
+        block = '> \u201c' + QUOTE + '\u201d A Made-Up Person, Example Labs'
+        out = A._site_post_process(BK_URL, self._md(block, '\u201c' + QUOTE + '\u201d the CEO said.'))
+        self.assertNotIn('A Made-Up Person', out)
+
+    def test_a_quote_that_does_not_repeat_stays(self):
+        block = '> \u201c' + QUOTE + '\u201d\n>\n> A Made-Up Person'
+        out = A._site_post_process(BK_URL, self._md(block, 'The CEO said something else entirely about the made-up plan.'))
+        self.assertIn(block, out)
+
+    def test_only_the_repeating_one_goes(self):
+        other = 'A different made-up quote that is said once, and only once, in this whole story.'
+        text = ('> ' + QUOTE + '\n\n> ' + other + '\n\nThe CEO said: ' + QUOTE + ' Then more text.')
+        out = A._site_post_process(BK_URL, text)
+        self.assertIn('> ' + other, out)
+        self.assertNotIn('> ' + QUOTE, out)
+
+    def test_a_short_blockquote_is_never_dropped(self):
+        text = '> Yes.\n\nShe said so. Yes.'
+        self.assertEqual(A._site_post_process(BK_URL, text), text)
+
+    def test_other_sites_untouched(self):
+        text = '> ' + QUOTE + '\n\n' + QUOTE
+        self.assertEqual(A._site_post_process('https://spacenews.com/x/', text), text)
+
+
+class SubstackTextTests(unittest.TestCase):
+    NOTES = ('In this made-up episode, the host talks with a made-up guest.\n\n'
+             '### About the guest\n\nThe guest founded a made-up firm.\n\n'
+             'Connect with the Guest on LinkedIn: <https://www.linkedin.example/in/made-up-guest/?originalSubdomain=ca>\n'
+            'Visit the Example Labs website: <https://www.example.org/>\n\n'
+             '* * *\n\n'
+             'Connect with the Host on LinkedIn: <https://linkedin.example/in/made-up-host>\n'
+             'Visit the Made Up Capital website: [https://www.example.net/](https://www.example.net/)')
+
+    def test_link_lists_and_the_rule_after_them_go(self):
+        out = A._site_post_process(SS_URL, self.NOTES)
+        self.assertNotIn('LinkedIn', out)
+        self.assertNotIn('website', out)
+        self.assertFalse(out.rstrip().endswith('* * *'))
+        self.assertTrue(out.endswith('The guest founded a made-up firm.'))
+        self.assertTrue(out.startswith('In this made-up episode'))
+
+    def test_a_rule_with_text_after_it_stays(self):
+        text = 'Intro.\n\n* * *\n\nMore of the notes.\n\nVisit the Example Labs website: <https://www.example.org/>'
+        out = A._site_post_process(SS_URL, text)
+        self.assertEqual(out, 'Intro.\n\n* * *\n\nMore of the notes.')
+
+    def test_sentences_with_links_or_colons_stay(self):
+        text = ('The host noted: [the report](https://example.org/r) was out, and it said a lot.\n\n'
+                'Chapter two: the guest explains why the lab moved to a made-up town.\n\n'
+                'Read it at https://example.org/r: it is short.\n\n'
+                'Notes: see [the made-up page](https://example.org/p) for the details.')
+        self.assertEqual(A._site_post_process(SS_URL, text), text)
+
+    def test_other_sites_untouched(self):
+        text = 'Visit the Example Labs website: <https://www.example.org/>'
+        self.assertEqual(A._site_post_process('https://spacenews.com/x/', text), text)
+
+
+class SubstackCutImageUrlTests(unittest.TestCase):
+    FULL = ('https://substackcdn.com/image/fetch/$s_!4j3h!,w_1456,c_limit,f_auto,q_auto:good,fl_progressive:steep/'
+            'https%3A%2F%2Fmedia.example.org%2Fpublic%2Fimages%2F42a5c425_3000x3000.jpeg')
+    CUT = 'https://substackcdn.com/image/fetch/$s_!4j3h!'
+
+    def _list(self, urls, page_url=SS_URL):
+        media = {'images': [{'src': u, 'alt': '', 'width': 1080, 'height': 1080} for u in urls]}
+        res = types.SimpleNamespace(media=media, url=page_url, html='', markdown='')
+        return [i['url'] for i in A.collect_images(res, '')]
+
+    def test_the_cut_off_form_is_dropped(self):
+        out = self._list([self.FULL, self.CUT, self.CUT + ','])
+        self.assertEqual(len(out), 1)
+        self.assertIn('media.example.org', out[0])
+
+    def test_the_full_url_alone_is_kept(self):
+        self.assertEqual(len(self._list([self.FULL])), 1)
+
+    def test_other_hosts_are_not_touched(self):
+        other = 'https://cdn.example.org/image/fetch/abc'
+        self.assertEqual(self._list([other], 'https://example.org/x'), [other])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
