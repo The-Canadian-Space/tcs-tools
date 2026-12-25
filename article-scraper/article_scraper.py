@@ -336,6 +336,38 @@ SITE_CONFIG = {
         # The story's own lead photo is in its widget, above the body.
         "image_scope": "div[data-source='current_post'] div.posts-wrapper > div.widget.post-partial:first-child",
     },
+    "betakit.com": {
+        "source": "BetaKit",
+        # BETAKIT_V1 (tcs-workflows#350): checked 2026-12-25 against one saved, rendered story page. The planned
+        # 2026-09-05 selector, div.entry-content, matches nothing there: the class sits on an <article>, which holds
+        # the story's own paragraphs (about 710 words) and nothing else. Outside it, in the same column: the lead
+        # photo (div.bk-article-media), a "Keep reading. It's free" sign-up card, a sponsor box with a banner picture
+        # and the topic links. Beside it: a rail of other stories, and a Related section below. None of those is
+        # selected. The lead photo is not in the body block, so image_scope lists it and the body's own pictures,
+        # and nothing else on the page (the rail's and the sponsor's pictures stay out). A "RELATED:" line that
+        # links another story's headline is cut in _site_post_process.
+        "selector": "article.entry-content",
+        "image_scope": "div.bk-article-media, article.entry-content",
+        "image_scope_every": True,
+        "image_scope_hero": True,
+    },
+    "substack.com": {
+        "source": "Substack",
+        # SUBSTACK_V1 (tcs-workflows#350): checked 2026-12-25 against one saved, rendered post, a podcast episode on
+        # a publication's own subdomain (config_for's suffix match covers every *.substack.com). div.body.markup is
+        # the post's text: the episode's show notes (a two-paragraph summary, timestamped section headings with
+        # bullets, a guest bio), 545 words, and the episode cover. It sits inside div.available-content; selecting
+        # both, as the 2026-09-05 plan did, would be the same text twice. The video/audio player, the sidebar (the
+        # publication's blurb, author avatars, other episodes' covers), the share and like bar and the comments are
+        # all outside it. Inside it, "exclude" drops the "Watch it on YouTube" button, the embedded player and the
+        # empty link buttons Substack puts in every heading. subscription-widget-wrap, Substack's inline subscribe
+        # box, was not on this page: it is listed from Substack's usual markup, and a missing class costs nothing.
+        # A paywalled post was not seen; its sign-up prompt is outside div.body.markup on the usual layout.
+        # The page has no <h1> (the title is an <h2>), so the title comes from og:title.
+        "selector": "div.body.markup",
+        "exclude": "p.button-wrapper, div.youtube-wrap, div.header-anchor-parent, div.subscription-widget-wrap",
+        "image_scope": "div.body.markup",
+    },
     "fireflyspace.com": {
         "source": "Firefly Aerospace",
         "selector": "div.entry-content",
@@ -1251,6 +1283,11 @@ def collect_images(result, body: str = "", seen_alts: dict = None) -> list:
             continue
         if _DROP_PATTERNS.search(src):
             continue
+        # SUBSTACK_CUT_URL_V1 (tcs-workflows#350): Substack's image URLs hold commas ($s_!4j3h!,w_1456,c_limit,...), and
+        # the media list splits a srcset on them. The first piece, https://substackcdn.com/image/fetch/$s_!4j3h!, is
+        # not a picture: the encoded address of the file (https%3A%2F%2F...) comes after the options.
+        if _SUBSTACK_CUT_URL.match(src):
+            continue
         w = img.get("width")
         h = img.get("height")
         if (isinstance(w, int) and w < 100) or (isinstance(h, int) and h < 100):
@@ -1620,6 +1657,78 @@ def _nasa_svs_chrome(text: str, credits: bool = True) -> str:
     return text
 
 
+# SUBSTACK_CUT_URL_V1 (tcs-workflows#350): a substackcdn.com fetch URL that stops before the encoded file address.
+_SUBSTACK_CUT_URL = re.compile(r"^https?://substackcdn\.com/image/fetch/(?!.*https?%3A)[^/]*$", re.IGNORECASE)
+
+# SUBSTACK_LINK_LINES_V1 (tcs-workflows#350): "Connect with <name> on LinkedIn: <link>" and "Visit the <name> website:
+# <link>", the link list that closes show notes. A line is only a short label ending in a colon and one link, so a
+# sentence that holds a link, or a colon before more words, stays.
+_LINK_ONLY_LINE = re.compile(
+    r"^[ \t]*[^\n:<>\[\]()]{2,80}:[ \t]*"
+    r"(?:<https?://[^>\s]+>|\[[^\]\n]*\]\(<?https?://[^)\s>]+>?\)|https?://[^\s<>]+)[ \t]*(?:\n|\Z)", re.MULTILINE)
+_TRAILING_RULE = re.compile(r"(?:\n[ \t]*(?:\*[ \t]*\*[ \t]*\*|-{3,}|_{3,})[ \t]*)+\s*\Z")
+
+
+def _substack_link_lines(text: str) -> str:
+    """SUBSTACK_LINK_LINES_V1: without the label-and-link lines, and without a rule left with nothing after it."""
+    out = _LINK_ONLY_LINE.sub("", text or "")
+    out = re.sub(r"\n{3,}", "\n\n", out).rstrip()
+    return _TRAILING_RULE.sub("", "\n" + out).strip() if out else out
+
+
+def _plain_words(text: str) -> str:
+    """Words only, in lower case: quote marks, markdown marks and spacing don't count as a difference."""
+    return " ".join(re.sub(r"[^\w\s]|_", " ", (text or "").casefold()).split())
+
+
+def _repeated_blockquotes(text: str) -> str:
+    """BETAKIT_PULL_QUOTE_V1 (tcs-workflows#350): BetaKit sets a pull quote above the paragraph that holds the same
+    sentence. A blockquote goes when its quote (the longest line, its first paragraph or a quoted span of 30
+    characters or more) appears, word for word, in the text outside the blockquotes. One that doesn't repeat stays."""
+    lines = (text or "").split("\n")
+    blocks, i = [], 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith(">"):
+            j = i
+            while j < len(lines) and lines[j].lstrip().startswith(">"):
+                j += 1
+            blocks.append((i, j))
+            i = j
+        else:
+            i += 1
+    if not blocks:
+        return text
+    inside = {k for a, b in blocks for k in range(a, b)}
+    rest = _plain_words("\n".join(l for k, l in enumerate(lines) if k not in inside))
+    drop = set()
+    for a, b in blocks:
+        quoted = [re.sub(r"^[ \t]*>+[ \t]?", "", l).strip() for l in lines[a:b]]
+        paras, cur = [], []
+        for q in quoted:
+            if q:
+                cur.append(q)
+            elif cur:
+                paras.append(" ".join(cur)); cur = []
+        if cur:
+            paras.append(" ".join(cur))
+        cands = []
+        if paras:
+            cands.append(paras[0])
+        longest = max(quoted, key=len, default="")
+        cands.append(longest)
+        for q in quoted:
+            cands += re.findall(r"[\u201c\"]([^\u201c\u201d\"]{30,})[\u201d\"]", q)
+        for c in cands:
+            w = _plain_words(c)
+            if len(w) >= 30 and w in rest:
+                drop.update(range(a, b))
+                break
+    if not drop:
+        return text
+    kept = [l for k, l in enumerate(lines) if k not in drop]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
 def _site_post_process(url: str, content: str) -> str:
     """Apply per-domain content cleanups identified in the 2026-06-20 audit.
 
@@ -1697,6 +1806,19 @@ def _site_post_process(url: str, content: str) -> str:
         # flagged stub then loses the prompt, keeping its free paragraphs under the marker.
         if len(out) < 2500 and any(m in plain_low for m in paywall_markers):
             out = PAYWALL_MARKER + "\n\n" + _spn_paywall_prompt(out)
+
+    # ---- betakit.com ----
+    if host == "betakit.com":
+        # BETAKIT_V1 (tcs-workflows#350): "RELATED: <another story's headline>" lines inside the story are links to
+        # other stories. The one on the saved page was a single paragraph: bold label, bold link.
+        out = re.sub(r"^[ \t]*\*\*RELATED:?\*\*:?[^\n]*\n?", "", out, flags=re.MULTILINE | re.IGNORECASE)
+        out = re.sub(r"\n{3,}", "\n\n", out).strip()
+        # BETAKIT_PULL_QUOTE_V1 (tcs-workflows#350)
+        out = _repeated_blockquotes(out)
+
+    # ---- substack.com ----
+    if host == "substack.com" or host.endswith(".substack.com"):
+        out = _substack_link_lines(out)
 
     # ---- europeanspaceflight.com ----
     if "europeanspaceflight.com" in host:
@@ -2514,6 +2636,9 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     # (its h1 is the bare headline). Canada From Orbit reads the h1 itself; this is for callers that pass no title.
     if final_title and _host_for(url) == "maritimelaunch.com":
         final_title = re.sub(r'\s*\|\s*Maritime Launch Services\s*$', '', final_title, flags=re.IGNORECASE).strip()
+    # BETAKIT_TITLE_SUFFIX_STRIP (tcs-workflows#350): BetaKit's og:title ends with ' | BetaKit'.
+    if final_title and _host_for(url) == "betakit.com":
+        final_title = re.sub(r'\s*\|\s*BetaKit\s*$', '', final_title, flags=re.IGNORECASE).strip()
     # AA_TITLE_SUFFIX_STRIP (tcs-workflows#299): the site name, if og:title carries one.
     if final_title and _host_for(url) == "aerospaceamerica.aiaa.org":
         final_title = re.sub(r'\s*[-|–—]\s*Aerospace America\s*$', '', final_title, flags=re.IGNORECASE).strip()
