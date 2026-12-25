@@ -336,6 +336,38 @@ SITE_CONFIG = {
         # The story's own lead photo is in its widget, above the body.
         "image_scope": "div[data-source='current_post'] div.posts-wrapper > div.widget.post-partial:first-child",
     },
+    "betakit.com": {
+        "source": "BetaKit",
+        # BETAKIT_V1 (tcs-workflows#350): checked 2026-12-25 against one saved, rendered story page. The planned
+        # 2026-09-05 selector, div.entry-content, matches nothing there: the class sits on an <article>, which holds
+        # the story's own paragraphs (about 710 words) and nothing else. Outside it, in the same column: the lead
+        # photo (div.bk-article-media), a "Keep reading. It's free" sign-up card, a sponsor box with a banner picture
+        # and the topic links. Beside it: a rail of other stories, and a Related section below. None of those is
+        # selected. The lead photo is not in the body block, so image_scope lists it and the body's own pictures,
+        # and nothing else on the page (the rail's and the sponsor's pictures stay out). A "RELATED:" line that
+        # links another story's headline is cut in _site_post_process.
+        "selector": "article.entry-content",
+        "image_scope": "div.bk-article-media, article.entry-content",
+        "image_scope_every": True,
+        "image_scope_hero": True,
+    },
+    "substack.com": {
+        "source": "Substack",
+        # SUBSTACK_V1 (tcs-workflows#350): checked 2026-12-25 against one saved, rendered post, a podcast episode on
+        # a publication's own subdomain (config_for's suffix match covers every *.substack.com). div.body.markup is
+        # the post's text: the episode's show notes (a two-paragraph summary, timestamped section headings with
+        # bullets, a guest bio), 545 words, and the episode cover. It sits inside div.available-content; selecting
+        # both, as the 2026-09-05 plan did, would be the same text twice. The video/audio player, the sidebar (the
+        # publication's blurb, author avatars, other episodes' covers), the share and like bar and the comments are
+        # all outside it. Inside it, "exclude" drops the "Watch it on YouTube" button, the embedded player and the
+        # empty link buttons Substack puts in every heading. subscription-widget-wrap, Substack's inline subscribe
+        # box, was not on this page: it is listed from Substack's usual markup, and a missing class costs nothing.
+        # A paywalled post was not seen; its sign-up prompt is outside div.body.markup on the usual layout.
+        # The page has no <h1> (the title is an <h2>), so the title comes from og:title.
+        "selector": "div.body.markup",
+        "exclude": "p.button-wrapper, div.youtube-wrap, div.header-anchor-parent, div.subscription-widget-wrap",
+        "image_scope": "div.body.markup",
+    },
     "fireflyspace.com": {
         "source": "Firefly Aerospace",
         "selector": "div.entry-content",
@@ -1698,6 +1730,13 @@ def _site_post_process(url: str, content: str) -> str:
         if len(out) < 2500 and any(m in plain_low for m in paywall_markers):
             out = PAYWALL_MARKER + "\n\n" + _spn_paywall_prompt(out)
 
+    # ---- betakit.com ----
+    if host == "betakit.com":
+        # BETAKIT_V1 (tcs-workflows#350): "RELATED: <another story's headline>" lines inside the story are links to
+        # other stories. The one on the saved page was a single paragraph: bold label, bold link.
+        out = re.sub(r"^[ \t]*\*\*RELATED:?\*\*:?[^\n]*\n?", "", out, flags=re.MULTILINE | re.IGNORECASE)
+        out = re.sub(r"\n{3,}", "\n\n", out).strip()
+
     # ---- europeanspaceflight.com ----
     if "europeanspaceflight.com" in host:
         # Donation widget at article end. Strip from "## Keep European
@@ -2514,6 +2553,9 @@ async def scrape_one(crawler: AsyncWebCrawler, article: dict) -> dict:
     # (its h1 is the bare headline). Canada From Orbit reads the h1 itself; this is for callers that pass no title.
     if final_title and _host_for(url) == "maritimelaunch.com":
         final_title = re.sub(r'\s*\|\s*Maritime Launch Services\s*$', '', final_title, flags=re.IGNORECASE).strip()
+    # BETAKIT_TITLE_SUFFIX_STRIP (tcs-workflows#350): BetaKit's og:title ends with ' | BetaKit'.
+    if final_title and _host_for(url) == "betakit.com":
+        final_title = re.sub(r'\s*\|\s*BetaKit\s*$', '', final_title, flags=re.IGNORECASE).strip()
     # AA_TITLE_SUFFIX_STRIP (tcs-workflows#299): the site name, if og:title carries one.
     if final_title and _host_for(url) == "aerospaceamerica.aiaa.org":
         final_title = re.sub(r'\s*[-|–—]\s*Aerospace America\s*$', '', final_title, flags=re.IGNORECASE).strip()

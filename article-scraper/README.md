@@ -112,7 +112,7 @@ NASASpaceflight, Spaceflight Now, SpacePolicyOnline, SpaceNews, Space Daily,
 SpaceWar, Space Scout, NASA Science, NASA, Planetary Society, ULA, SpaceQ,
 Stoke Space, IEEE Spectrum, Firefly Aerospace, Relativity Space, Axiom Space,
 EIN Presswire, NordSpace, Maritime Launch Services, Reaction Dynamics, Canada
-Rocket Company, Aerospace America.
+Rocket Company, Aerospace America, BetaKit, Substack (any *.substack.com).
 
 ## WAF-protected sites (Pattern B)
 
